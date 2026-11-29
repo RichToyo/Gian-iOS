@@ -313,13 +313,18 @@ struct AppRootView: View {
         let monitor = NWPathMonitor()
         let stream = AsyncStream<LocalConnectivity> { continuation in
             monitor.pathUpdateHandler = { path in
-                continuation.yield(path.status == .satisfied ? .available : .unavailable)
+                // `.requiresConnection` can still connect (a VPN or cellular
+                // coming up on demand): only `.unsatisfied` is no route.
+                continuation.yield(path.status == .unsatisfied ? .unavailable : .available)
             }
             monitor.start(queue: .global(qos: .utility))
             continuation.onTermination = { _ in monitor.cancel() }
         }
+        let reporter = ConnectivityReporter { [store] connectivity in
+            _ = await store.dispatch(.noteLocalConnectivity(connectivity))
+        }
         for await connectivity in stream {
-            await store.dispatch(.noteLocalConnectivity(connectivity))
+            await reporter.update(connectivity)
         }
     }
 }

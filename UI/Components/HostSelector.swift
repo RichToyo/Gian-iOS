@@ -34,25 +34,37 @@ struct HostTitleLabel: View {
 }
 
 /// Green online, pulsing amber while connecting, red when the current Host
-/// can't be reached, gray when there is no connection to report on.
+/// can't be reached, gray when there is no connection to report on. A
+/// connect that finishes within a moment (a resync, a quick reconnect) keeps
+/// the dot as it was, so routine recoveries don't read as reconnecting.
 struct HostStatusDot: View {
     let status: HostStatus
     var size: CGFloat = 8
+    @State private var shown: HostStatus?
     @State private var dimmed = false
+
+    static let connectingDelay: Duration = .milliseconds(1500)
+
+    private var displayed: HostStatus { shown ?? status }
 
     var body: some View {
         Circle()
             .fill(color)
             .frame(width: size, height: size)
-            .opacity(status == .connecting && dimmed ? 0.35 : 1)
-            .animation(status == .connecting ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true) : .default, value: dimmed)
-            .onAppear { dimmed = status == .connecting }
-            .onChange(of: status) { _, value in dimmed = value == .connecting }
+            .opacity(displayed == .connecting && dimmed ? 0.35 : 1)
+            .animation(displayed == .connecting ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true) : .default, value: dimmed)
+            .task(id: status) {
+                if status == .connecting, let shown, shown != .connecting {
+                    do { try await Task.sleep(for: Self.connectingDelay) } catch { return }
+                }
+                shown = status
+                dimmed = status == .connecting
+            }
             .accessibilityHidden(true)
     }
 
     private var color: Color {
-        switch status {
+        switch displayed {
         case .online: GianTheme.Colors.success
         case .connecting: GianTheme.Colors.warning
         case .offline: GianTheme.Colors.failure

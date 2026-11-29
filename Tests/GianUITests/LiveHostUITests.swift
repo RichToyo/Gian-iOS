@@ -149,6 +149,62 @@ final class LiveHostUITests: XCTestCase {
         snap("live-14-back-to-first")
     }
 
+    /// The connection through idle time and trips away from the app: a short
+    /// trip (inside the background grace) must not reconnect at all, a long
+    /// one must come back online quickly. Runs only with
+    /// TEST_RUNNER_GIAN_LIVE_SOAK=1 (it takes about four minutes).
+    func testConnectionThroughIdleAndTripsAway() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GIAN_LIVE_SOAK"] == "1" else { throw XCTSkip("Set TEST_RUNNER_GIAN_LIVE_SOAK=1") }
+        let token = try XCTUnwrap(environment["GIAN_LIVE_ENROLLMENT_TOKEN"].flatMap { $0.isEmpty ? nil : $0 })
+        let code = try XCTUnwrap(environment["GIAN_LIVE_PAIRING_CODE"].flatMap { $0.isEmpty ? nil : $0 })
+        try connect(server: environment["GIAN_LIVE_SERVER"] ?? "https://localhost:8444", enrollmentToken: token, code: code)
+        let online = hostTitle("Gian-iOS Test Host 15, Online")
+        XCTAssertTrue(online.waitForExistence(timeout: 30), "Not online after pairing")
+
+        func secondsUntilOnline(limit: TimeInterval) -> TimeInterval? {
+            let start = Date()
+            while Date().timeIntervalSince(start) < limit {
+                if online.exists { return Date().timeIntervalSince(start) }
+                usleep(200_000)
+            }
+            return nil
+        }
+        // Another app in front (the Home button press doesn't background an
+        // app on the Duo simulator).
+        let other = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        func away(_ seconds: UInt32) {
+            other.activate()
+            XCTAssertTrue(other.wait(for: .runningForeground, timeout: 10))
+            sleep(seconds)
+            app.activate()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        }
+
+        // Idle on the list.
+        for _ in 0..<9 {
+            sleep(10)
+            XCTAssertTrue(online.exists, "Went offline while idle")
+        }
+        // A short trip: still connected on return.
+        away(8)
+        let short = secondsUntilOnline(limit: 10)
+        XCTAssertNotNil(short, "Not online after a short trip away")
+        XCTAssertLessThan(short ?? 99, 1.5, "A short trip away should not reconnect")
+        // A long trip (past the grace): back online quickly.
+        away(45)
+        let long = secondsUntilOnline(limit: 30)
+        XCTAssertNotNil(long, "Not online after a long trip away")
+        // Short again, then idle.
+        away(8)
+        XCTAssertNotNil(secondsUntilOnline(limit: 10), "Not online after the second short trip")
+        for _ in 0..<6 {
+            sleep(10)
+            XCTAssertTrue(online.exists, "Went offline while idle after the trips")
+        }
+        snap("live-soak-end")
+    }
+
     /// Setup: server + enrollment token, then the Host's one-time code.
     private func connect(server: String, enrollmentToken: String, code: String) throws {
         app = XCUIApplication()

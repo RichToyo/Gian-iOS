@@ -25,8 +25,8 @@ struct DirectoryContent: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("directory-top")
-                    if let connectionNotice {
-                        ListConnectionNoticeView(notice: connectionNotice, onRetry: onRetryConnection, onPair: onAddHost)
+                    DelayedConnectionNotice(notice: connectionNotice) { notice in
+                        ListConnectionNoticeView(notice: notice, onRetry: onRetryConnection, onPair: onAddHost)
                     }
                     if let result = directory.temporarySearchResult,
                        currentPage.phase != .denied, currentPage.phase != .unsupported {
@@ -473,5 +473,32 @@ struct ListConnectionNoticeView: View {
         .padding(.bottom, GianTheme.Metrics.paddingSmall)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("list-connection-notice")
+    }
+}
+
+/// Shows the list's connection notice without flicker: "Reconnecting…" only
+/// once a reconnect has taken a moment (most finish within a second), and a
+/// notice stays a moment after it clears, since each retry while the Server
+/// is unreachable clears it briefly ("trying again") before it fails again.
+struct DelayedConnectionNotice<Content: View>: View {
+    let notice: ListConnectionNotice?
+    @ViewBuilder var content: (ListConnectionNotice) -> Content
+    @State private var shown: ListConnectionNotice?
+
+    static var reconnectingDelay: Duration { .seconds(2) }
+    static var clearingDelay: Duration { .milliseconds(1500) }
+
+    var body: some View {
+        Group {
+            if let shown { content(shown) }
+        }
+        .task(id: notice) {
+            if notice == .reconnecting, shown == nil {
+                do { try await Task.sleep(for: Self.reconnectingDelay) } catch { return }
+            } else if notice == nil, shown != nil {
+                do { try await Task.sleep(for: Self.clearingDelay) } catch { return }
+            }
+            shown = notice
+        }
     }
 }

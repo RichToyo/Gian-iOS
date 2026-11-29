@@ -13,6 +13,11 @@ final class BackgroundGrace {
     private var timer: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var letGo: (@MainActor () async -> Void)?
+    /// Bumped on every return: a letting-go that iOS's expiry queued while
+    /// the app was being suspended must not run after the app is back (it
+    /// used to, and then disconnected a visible app and left it believing it
+    /// was in the background).
+    private var generation = 0
 
     var isPending: Bool { timer != nil }
 
@@ -36,6 +41,7 @@ final class BackgroundGrace {
 
     /// Back in front within the grace: the connection never dropped.
     func cancel() {
+        generation += 1
         timer?.cancel(); timer = nil
         letGo = nil
         endBackgroundTask()
@@ -45,9 +51,16 @@ final class BackgroundGrace {
         guard timer != nil, let letGo else { return }
         timer?.cancel(); timer = nil
         self.letGo = nil
+        let token = generation
         Task { @MainActor [weak self] in
+            // Back in front already (the app was suspended before this ran):
+            // the return has taken over; letting go now would disconnect it.
+            guard let self, token == self.generation, UIApplication.shared.applicationState != .active else {
+                self?.endBackgroundTask()
+                return
+            }
             await letGo()
-            self?.endBackgroundTask()
+            self.endBackgroundTask()
         }
     }
 
