@@ -46,6 +46,11 @@ final class CodeHighlighterTests: XCTestCase {
         XCTAssertFalse(tokens.contains { $0.1 == .number })
     }
 
+    func testProseAndUntaggedBlocksStayPlain() {
+        XCTAssertEqual(CodeHighlighter.tokens("A file for the test, don't color it", language: "md").map(\.1), [.plain])
+        XCTAssertEqual(CodeHighlighter.tokens("if x { return 1 }", language: nil).map(\.1), [.plain])
+    }
+
     func testVeryLongCodeStaysPlain() {
         let code = String(repeating: "let a = 1\n", count: 4_000)
         XCTAssertEqual(CodeHighlighter.highlight(code, language: "swift").runs.count, 1)
@@ -127,5 +132,16 @@ final class PickedImageTests: XCTestCase {
     func testPhotoNamesAreSafeFilenames() {
         let name = "Photo \(PickedImage.stamp.string(from: Date())) 2.jpg"
         XCTAssertTrue(AttachmentRules.safeFilename(name))
+    }
+}
+
+final class ConversationDetailsTests: XCTestCase {
+    func testContextUsageReadsAsPercentAndTokens() {
+        let details = ConversationDetails(agentName: "Codex", contextTokensUsed: 84_000, contextWindowTokens: 200_000)
+        XCTAssertEqual(details.contextSummary, "42% · 84k of 200k tokens")
+        XCTAssertEqual(details.contextFraction ?? 0, 0.42, accuracy: 0.001)
+        XCTAssertEqual(ConversationDetails.tokens(1_500_000), "1.5M")
+        XCTAssertEqual(ConversationDetails.tokens(900), "900")
+        XCTAssertNil(ConversationDetails(agentName: "Codex", contextTokensUsed: 10).contextSummary)
     }
 }

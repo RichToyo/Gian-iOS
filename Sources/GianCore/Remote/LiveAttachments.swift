@@ -125,6 +125,36 @@ extension LiveGianClientService {
         }
     }
 
+    /// `file.tree`: a folder of the conversation's workspace, 200 entries a
+    /// page, without hidden entries and node_modules (the Host's rules).
+    public func browseWorkspace(scope: ClientScope, sessionID: SessionID, directory: String, after: String?) async -> WorkspaceListingResponse {
+        do {
+            try requireCapability(.fileRead, scope: scope)
+            guard directory.utf16.count <= 4096, !directory.contains("\0"), (after?.utf16.count ?? 0) <= 256 else {
+                throw RemoteClientError.invalidPayload
+            }
+            var params: [String: WireValue] = ["session_id": .string(sessionID.rawValue), "directory": .string(directory)]
+            if let after { params["after"] = .string(after) }
+            let result = try await rpc(scope: scope, method: "file.tree", params: .object(params))
+            try result.closed(["entries", "has_more"])
+            let entries = try result.array("entries", maximum: 200).map { entry -> WorkspaceEntry in
+                try entry.closed(["name", "reference", "kind"])
+                let kind = try entry.string("kind")
+                guard kind == "file" || kind == "directory" else { throw RemoteClientError.invalidPayload }
+                return WorkspaceEntry(name: try entry.string("name", maximum: 256),
+                                      reference: try entry.string("reference", maximum: 4096), isDirectory: kind == "directory")
+            }
+            return .entries(entries, hasMore: try result.boolean("has_more"))
+        } catch {
+            let safe = note(error)
+            if safe == .capabilityDenied { return .failed("The Host doesn't let this device read files.") }
+            if case .server(let code, _) = safe, code == "FILE_REFERENCE_EXPIRED" || code == "REMOTE_CAPABILITY_DENIED" {
+                return .failed("This conversation's files aren't available right now.")
+            }
+            return .failed(safe.safeDescription)
+        }
+    }
+
     public func previewFile(scope: ClientScope, handleID: String) async -> AttachmentTransferResponse {
         do {
             try requireCapability(.fileRead, scope: scope)

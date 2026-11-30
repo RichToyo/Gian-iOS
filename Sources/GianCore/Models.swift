@@ -209,6 +209,10 @@ public struct SessionRecord: Sendable, Equatable, Identifiable {
     /// `fast`, or nil for the standard tier.
     public var serviceTier: String?
     public var approvalMode: String?
+    /// How much of the Agent's context window the conversation uses, when
+    /// the Host reports it.
+    public var contextTokensUsed: Int?
+    public var contextWindowTokens: Int?
 
     public init(
         id: SessionID,

@@ -319,6 +319,49 @@ final class GianUITests: XCTestCase {
         XCTAssertTrue((typed.value as? String ?? "").contains("Draft during updates"))
     }
 
+    /// The chat title opens the conversation's details; Files browses its
+    /// workspace into a file; Rename changes the title.
+    func testConversationDetailsFilesAndRename() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments += ["-previewScript", "fullDirectory", "-previewReady", "-previewDestination", "chat"]
+        app.launch()
+        let title = app.buttons["conversation-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 30))
+        title.tap()
+        let files = app.buttons["Files"]
+        XCTAssertTrue(files.waitForExistence(timeout: 5), "The details panel should offer Files. \(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts["Agent"].exists)
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "details-panel"; shot.lifetime = .keepAlways; add(shot) }
+        files.tap()
+        let sources = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Sources'")).firstMatch
+        XCTAssertTrue(sources.waitForExistence(timeout: 10), "The workspace's folders should list")
+        sources.tap()
+        let file = app.buttons.matching(NSPredicate(format: "label CONTAINS 'MooringLine.swift'")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10))
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "files-folder"; shot.lifetime = .keepAlways; add(shot) }
+        file.tap()
+        let text = app.descendants(matching: .any)["file-reference-text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 10), "The file should open")
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "file-viewer"; shot.lifetime = .keepAlways; add(shot) }
+        app.buttons["Done"].tap()
+
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        title.tap()
+        app.buttons["Rename…"].tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        if let current = field.value as? String, !current.isEmpty {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        }
+        field.typeText("Renamed in test")
+        app.alerts.buttons["Rename"].tap()
+        let renamed = app.descendants(matching: .any).matching(identifier: "conversation-title")
+            .matching(NSPredicate(format: "label CONTAINS 'Renamed in test'")).firstMatch
+        XCTAssertTrue(renamed.waitForExistence(timeout: 10), "The title should change")
+    }
+
     /// An approval names what it approves (the command), and answering it
     /// leaves a line saying what was answered.
     func testApprovalShowsItsCommandAndAnswering() throws {

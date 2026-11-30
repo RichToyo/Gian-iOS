@@ -240,6 +240,10 @@ public final class GianClientStore {
         case .setConversationThinking(let thinking): return await updateConversation(.thinking(thinking))
         case .setConversationFast(let enabled): return await updateConversation(.fast(enabled))
         case .setConversationApprovalMode(let mode): return await updateConversation(.approvalMode(mode))
+        case .renameConversation(let raw):
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.count <= RemoteLimits.maxConversationNameCharacters else { return reject(.emptyDraft) }
+            return await updateConversation(.name(name))
         case .selectWorkspace(let id):
             state.composer.selection.workspaceID = id
             return persistenceResult()

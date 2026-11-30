@@ -26,35 +26,50 @@ enum LinkDestination: Equatable {
     }
 }
 
-/// A linked file, read-only: text and code in a monospaced, selectable view;
-/// images as images; anything else through Quick Look.
+/// A linked file, read-only, in a sheet of its own (links in replies).
 struct FileReferenceSheet: View {
     let reference: String
     let load: (String) async -> FileReferencePreviewResponse
     var onClose: () -> Void
 
-    @State private var result: FileReferencePreviewResponse?
-
     var body: some View {
         NavigationStack {
-            content
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
+            FilePreviewScreen(reference: reference, load: load)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Done", action: onClose)
                     }
-                    if case .preview(_, let data) = result, let text = String(data: data, encoding: .utf8) {
-                        ToolbarItem(placement: .primaryAction) {
-                            CopyTextButton(text: text, label: "Copy file")
-                        }
-                    }
                 }
         }
-        .task(id: reference) {
-            result = nil
-            result = await load(reference)
-        }
+    }
+}
+
+/// A file of the conversation's workspace, read-only: text and code in a
+/// monospaced, selectable view; images as images; anything else through
+/// Quick Look.
+struct FilePreviewScreen: View {
+    let reference: String
+    let load: (String) async -> FileReferencePreviewResponse
+
+    @State private var result: FileReferencePreviewResponse?
+    @Environment(\.closeWorkspaceBrowser) private var closeBrowser
+
+    var body: some View {
+        content
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { CloseWorkspaceBrowserItem(close: closeBrowser) }
+            .toolbar {
+                if case .preview(_, let data) = result, let text = String(data: data, encoding: .utf8) {
+                    ToolbarItem(placement: .primaryAction) {
+                        CopyTextButton(text: text, label: "Copy file")
+                    }
+                }
+            }
+            .task(id: reference) {
+                result = nil
+                result = await load(reference)
+            }
     }
 
     private var title: String {
@@ -92,7 +107,7 @@ struct FileReferenceSheet: View {
                 }
                 .accessibilityIdentifier("file-reference-text")
             } else {
-                AttachmentPreviewSheet(name: name, data: data, onClose: onClose)
+                AttachmentPreviewSheet(name: name, data: data, onClose: {})
             }
         case .notPreviewable:
             ContentUnavailableView("Can't preview this file", systemImage: "doc",

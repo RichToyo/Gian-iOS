@@ -1,9 +1,10 @@
 import SwiftUI
 
 /// Light syntax colouring for code blocks: comments, strings, numbers and the
-/// common languages' keywords. One linear pass, no grammar; an unknown
-/// language still gets strings, numbers and comments. Results are cached by
-/// source, and very long blocks stay plain.
+/// common languages' keywords. One linear pass, no grammar. Only recognised
+/// languages are coloured: prose, Markdown and untagged blocks stay plain
+/// (an apostrophe read as a string, or "for" as a keyword, looked broken).
+/// Results are cached by source, and very long blocks stay plain.
 enum CodeHighlighter {
     static let limit = 30_000
 
@@ -33,6 +34,7 @@ enum CodeHighlighter {
 
     static func tokens(_ code: String, language: String?) -> [(String, Token)] {
         let family = Family(language)
+        if family == .unknown { return code.isEmpty ? [] : [(code, .plain)] }
         let characters = Array(code)
         var tokens: [(String, Token)] = []
         var plain = ""
@@ -136,7 +138,7 @@ enum CodeHighlighter {
             case "ruby", "rb": self = .ruby
             case "sql", "postgresql", "mysql", "sqlite": self = .sql
             case "json", "jsonc", "yaml", "yml", "toml", "ini": self = .data
-            case "html", "xml", "svg", "css", "scss", "md", "markdown": self = .markup
+            case "html", "xml", "svg", "css", "scss": self = .markup
             default: self = .unknown
             }
         }

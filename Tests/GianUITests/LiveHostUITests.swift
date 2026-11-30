@@ -95,6 +95,39 @@ final class LiveHostUITests: XCTestCase {
         snap("live-06-after-update")
         XCTAssertTrue(app.buttons[target].waitForExistence(timeout: 10), "Host did not confirm the approval change")
         dismissMenu()
+
+        // Files: the workspace through file.tree, a file through file.resolve
+        // and file.preview (build/live15 puts README.md in the demo workspace).
+        let chatTitle = app.buttons["conversation-title"]
+        XCTAssertTrue(chatTitle.waitForExistence(timeout: 10))
+        chatTitle.tap()
+        let files = app.buttons["Files"]
+        XCTAssertTrue(files.waitForExistence(timeout: 5), "Files missing from the conversation's details")
+        files.tap()
+        let readme = app.buttons.matching(NSPredicate(format: "label CONTAINS 'README.md'")).firstMatch
+        XCTAssertTrue(readme.waitForExistence(timeout: 20), "The workspace did not list. \(app.debugDescription)")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'notes'")).firstMatch.exists, "Folders should list")
+        snap("live-07-files")
+        readme.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["file-reference-text"].waitForExistence(timeout: 20), "The file did not open")
+        snap("live-08-file")
+        app.buttons["Done"].tap()
+
+        // Rename through session.update.
+        XCTAssertTrue(chatTitle.waitForExistence(timeout: 5))
+        chatTitle.tap()
+        app.buttons["Rename…"].tap()
+        let renameField = app.alerts.textFields.firstMatch
+        XCTAssertTrue(renameField.waitForExistence(timeout: 5))
+        renameField.tap()
+        if let current = renameField.value as? String, !current.isEmpty {
+            renameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        }
+        renameField.typeText("Live renamed")
+        app.alerts.buttons["Rename"].tap()
+        let renamed = app.descendants(matching: .any).matching(identifier: "conversation-title")
+            .matching(NSPredicate(format: "label CONTAINS 'Live renamed'")).firstMatch
+        XCTAssertTrue(renamed.waitForExistence(timeout: 15), "The Host did not rename the conversation")
     }
 
     /// Add Host while signed in: pair the second test Host from the Hosts

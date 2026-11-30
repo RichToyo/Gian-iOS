@@ -17,6 +17,7 @@ extension LiveGianClientService {
             "session_revision": .string(request.sessionRevision),
         ]
         switch request.change {
+        case .name(let name): params["name"] = .string(name)
         case .model(let model): params["model"] = model.map(WireValue.string) ?? .null
         case .thinking(let thinking): params["thinking"] = thinking.map(WireValue.string) ?? .null
         case .fast(let enabled): params["service_tier"] = .string(enabled ? "fast" : "standard")

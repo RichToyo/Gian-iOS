@@ -53,6 +53,8 @@ struct AdaptiveRoot: View {
     var onPageOlder: () -> Void = {}
     var onOpenFileReference: (String) async -> FileReferencePreviewResponse = { _ in .unsupported }
     var onRemoveCurrentHost: () -> Void = {}
+    var onBrowseWorkspace: (String, String?) async -> WorkspaceListingResponse = { _, _ in .unsupported }
+    var onRenameConversation: (String) -> Void = { _ in }
     var onRespondToInteraction: (InteractionID, ActionID, [String: InteractionValue]) -> Void = { _, _, _ in }
     var onRequestTranslation: (String, String) -> Void = { _, _ in }
     var onCancelReadingTranslation: (String) -> Void = { _ in }
@@ -430,7 +432,9 @@ struct AdaptiveRoot: View {
                 onOpenNewChat: onOpenNewChat,
                 onOpenSettings: onOpenSettings,
                 host: currentHost,
-                onOpenFileReference: onOpenFileReference
+                onOpenFileReference: onOpenFileReference,
+                onBrowseWorkspace: onBrowseWorkspace,
+                onRename: onRenameConversation
             )
         } else {
             ContentUnavailableView(

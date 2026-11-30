@@ -79,6 +79,8 @@ public enum GianClientAction: Sendable {
     case setConversationThinking(String?)
     case setConversationFast(Bool)
     case setConversationApprovalMode(String?)
+    /// Renames the open conversation (`session.update` name).
+    case renameConversation(String)
     /// New-chat options, sent with or right after creation.
     case selectThinking(String?)
     case selectFast(Bool)

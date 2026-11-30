@@ -319,6 +319,31 @@ struct ContractTests {
         #expect(service.respondCount == 0)
     }
 
+    @Test func renamingTheOpenConversationKeepsTheHostsTitle() async throws {
+        let (store, _, clock) = makeHarness()
+        _ = try await signIn(store, clock: clock)
+        #expect((await store.dispatch(.selectConversation(PreviewFixtures.sessionID))).isApplied)
+        #expect((await store.dispatch(.renameConversation("  Night shift notes  "))).isApplied)
+        #expect(store.state.conversation?.session.title == "Night shift notes")
+        #expect(await store.dispatch(.renameConversation("   ")) == .rejected(.emptyDraft))
+    }
+
+    @Test func theWorkspaceIsBrowsedThroughTheOpenConversation() async throws {
+        let (store, _, clock) = makeHarness()
+        _ = try await signIn(store, clock: clock)
+        #expect(await store.browseWorkspace(directory: "") == .failed("Open the conversation first."))
+        #expect((await store.dispatch(.selectConversation(PreviewFixtures.sessionID))).isApplied)
+        guard case .entries(let root, let more) = await store.browseWorkspace(directory: "") else { Issue.record("no listing"); return }
+        #expect(root.map(\.name) == ["Sources", "README.md"])
+        #expect(root.first?.isDirectory == true)
+        #expect(!more)
+        guard case .preview(let name, let data) = await store.previewFileReference("Sources/MooringLine.swift") else {
+            Issue.record("no preview"); return
+        }
+        #expect(name == "MooringLine.swift")
+        #expect(String(decoding: data, as: UTF8.self).contains("struct MooringLine"))
+    }
+
     /// A failed answer used to be final ("The response failed to send").
     @Test func aFailedAnswerKeepsItsReasonAndCanBeSentAgain() async throws {
         let (store, service, clock) = makeHarness()

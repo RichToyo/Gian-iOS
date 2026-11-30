@@ -792,7 +792,15 @@ enum StoreProjection {
             canSendQueueNow: state.capabilities.state(of: .queueSendNow) == .supported
                 && (!isTurnActive || state.capabilities.state(of: .turnSteer) == .supported),
             pendingSend: pendingSend(state, sessionID: sessionID, rows: transcriptRows),
-            holdsDraft: holdsDraft(state, sessionID: sessionID)
+            holdsDraft: holdsDraft(state, sessionID: sessionID),
+            details: ConversationDetails(
+                taskTitle: session.taskID.flatMap { id in state.openTasks.first { $0.id == id }?.title },
+                repositoryName: state.workspaces.first { $0.id == session.workspaceID }?.name,
+                agentName: session.agentName,
+                model: session.model,
+                contextTokensUsed: session.contextTokensUsed,
+                contextWindowTokens: session.contextWindowTokens
+            )
         )
     }
 

@@ -198,7 +198,12 @@ enum PreviewDirectory {
     }
 
     private static func mooring(_ now: Date) -> SessionRecord {
-        session(id: "session-mooring", title: "Mooring notes", taskID: PreviewFixtures.taskID, status: .done, archived: false, activity: now.addingTimeInterval(-3600), real: true, now: now)
+        {
+            var record = session(id: "session-mooring", title: "Mooring notes", taskID: PreviewFixtures.taskID, status: .done, archived: false, activity: now.addingTimeInterval(-3600), real: true, now: now)
+            record.contextTokensUsed = 84_000
+            record.contextWindowTokens = 200_000
+            return record
+        }()
     }
 
     private static func extraSessions(_ now: Date) -> [SessionRecord] {
@@ -392,6 +397,29 @@ public final class PreviewGianClientService: GianClientServicing {
         }
     }
 
+    /// A small fictional workspace for the Files browser.
+    static let previewWorkspace: [String: [WorkspaceEntry]] = [
+        "": [WorkspaceEntry(name: "Sources", reference: "Sources", isDirectory: true),
+             WorkspaceEntry(name: "README.md", reference: "README.md", isDirectory: false)],
+        "Sources": [WorkspaceEntry(name: "MooringLine.swift", reference: "Sources/MooringLine.swift", isDirectory: false)],
+    ]
+    static let previewFiles: [String: String] = [
+        "README.md": "# Harbor\n\nFictional mooring monitor used in previews.\n",
+        "Sources/MooringLine.swift": "struct MooringLine {\n    let tension: Double  // kN\n    var isSafe: Bool { tension < 95 }\n}\n",
+    ]
+
+    public func browseWorkspace(scope: ClientScope, sessionID: SessionID, directory: String, after: String?) async -> WorkspaceListingResponse {
+        _ = (scope, sessionID, after)
+        guard let entries = Self.previewWorkspace[directory] else { return .failed("No such folder.") }
+        return .entries(entries, hasMore: false)
+    }
+
+    public func previewFileReference(scope: ClientScope, sessionID: SessionID, reference: String) async -> FileReferencePreviewResponse {
+        _ = (scope, sessionID)
+        guard let text = Self.previewFiles[reference] else { return .failed("That file wasn't found in this conversation's repository.") }
+        return .preview(name: (reference as NSString).lastPathComponent, data: Data(text.utf8))
+    }
+
     public func respondToInteraction(scope: ClientScope, request: InteractionRespondRequest) async -> CommandDispatchResponse {
         _ = scope
         respondCount += 1
@@ -499,6 +527,7 @@ public final class PreviewGianClientService: GianClientServicing {
         }
         guard record.revision == request.sessionRevision else { return .rejected(message: "Revision mismatch") }
         switch request.change {
+        case .name(let name): record.title = name
         case .model(let model):
             record.model = model
             record.thinking = nil

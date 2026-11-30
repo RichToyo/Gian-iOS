@@ -169,6 +169,8 @@ struct AppRootView: View {
                 onPageOlder: { dispatch(.pageOlderTranscript) },
                 onOpenFileReference: { await store.previewFileReference($0) },
                 onRemoveCurrentHost: { dispatch(.removeCurrentHost) },
+                onBrowseWorkspace: { await store.browseWorkspace(directory: $0, after: $1) },
+                onRenameConversation: { dispatch(.renameConversation($0)) },
                 onRespondToInteraction: { dispatch(.respondToInteraction($0, actionID: $1, values: $2)) },
                 onRequestTranslation: { dispatch(.requestReadingTranslation(sourceID: $0, text: $1)) },
                 onCancelReadingTranslation: { dispatch(.cancelReadingTranslation(sourceID: $0)) },

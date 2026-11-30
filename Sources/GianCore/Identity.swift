@@ -20,6 +20,8 @@ public enum GianCore {
 
 public enum RemoteLimits {
     public static let maxAttachmentBytes = 20 * 1024 * 1024
+    /// The protocol's name limit (MAX_NAME_CHARS).
+    public static let maxConversationNameCharacters = 256
     /// Exactly seven 24-hour periods. The recent-activity boundary is inclusive.
     public static let recentActivity: TimeInterval = 7 * 24 * 60 * 60
     /// Host `text_length` counts JavaScript UTF-16 code units, not Swift graphemes.

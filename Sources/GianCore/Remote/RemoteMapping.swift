@@ -149,6 +149,8 @@ enum RemoteMapping {
         record.thinking = try value.optionalString("thinking", maximum: 256)
         record.serviceTier = try value.optionalString("service_tier", maximum: 256)
         record.approvalMode = try value.optionalString("approval_mode", maximum: 256)
+        if !value["context_tokens_used"].isNull { record.contextTokensUsed = try value.integer("context_tokens_used", range: 0...Int(Int32.max)) }
+        if !value["context_window_tokens"].isNull { record.contextWindowTokens = try value.integer("context_window_tokens", range: 1...Int(Int32.max)) }
         if !value["queue"].isNull { record.queue = try queue(value["queue"], session: id) }
         return record
     }

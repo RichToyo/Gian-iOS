@@ -33,6 +33,27 @@ public protocol GianClientServicing: AnyObject {
     /// A file a reply links to (`[Foo](src/foo.ts)`), resolved by the Host
     /// inside the conversation's repository and previewed read-only.
     func previewFileReference(scope: ClientScope, sessionID: SessionID, reference: String) async -> FileReferencePreviewResponse
+    /// One page of a folder in the conversation's workspace (`file.tree`):
+    /// names, references to open with `previewFileReference`, files or folders.
+    func browseWorkspace(scope: ClientScope, sessionID: SessionID, directory: String, after: String?) async -> WorkspaceListingResponse
+}
+
+public struct WorkspaceEntry: Sendable, Equatable, Identifiable {
+    public var name: String
+    /// The path within the workspace, as `file.resolve` and `file.tree` take it.
+    public var reference: String
+    public var isDirectory: Bool
+    public var id: String { reference }
+
+    public init(name: String, reference: String, isDirectory: Bool) {
+        self.name = name; self.reference = reference; self.isDirectory = isDirectory
+    }
+}
+
+public enum WorkspaceListingResponse: Sendable, Equatable {
+    case entries([WorkspaceEntry], hasMore: Bool)
+    case failed(String)
+    case unsupported
 }
 
 public enum FileReferencePreviewResponse: Sendable, Equatable {
@@ -50,6 +71,7 @@ extension GianClientServicing {
     public func agentOptions(scope: ClientScope, request: AgentOptionsRequest) async -> AgentOptionsResponse { .unavailable }
     public func agentLogo(scope: ClientScope, pluginID: String, variant: AgentLogoVariant) async -> AgentLogoResponse { .unsupported }
     public func previewFileReference(scope: ClientScope, sessionID: SessionID, reference: String) async -> FileReferencePreviewResponse { .unsupported }
+    public func browseWorkspace(scope: ClientScope, sessionID: SessionID, directory: String, after: String?) async -> WorkspaceListingResponse { .unsupported }
     public func mutateQueue(scope: ClientScope, request: QueueMutationRequest) async -> CommandDispatchResponse {
         .failed(request.commandID, message: "Queue changes are not supported by this Host.")
     }
@@ -79,6 +101,8 @@ public struct QueueMutationRequest: Sendable, Equatable {
 /// One conversation setting change. The Host accepts these mid-run and
 /// applies them from the next turn; nil resets to the Agent default.
 public enum SessionSettingChange: Sendable, Equatable {
+    /// The conversation's title.
+    case name(String)
     case model(String?)
     case thinking(String?)
     case fast(Bool)

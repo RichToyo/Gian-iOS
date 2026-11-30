@@ -115,6 +115,15 @@ struct AssistantMessageView: View {
             if row.isFinalResult {
                 HStack(spacing: GianTheme.Metrics.paddingSmall) {
                     CopyTextButton(text: row.markdown, label: "Copy reply")
+                    ShareLink(item: row.markdown) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.footnote)
+                            .foregroundStyle(GianTheme.Colors.secondaryLabel)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Share reply")
                     if let time = row.time { MessageTime(date: time) }
                 }
                 translationArea

@@ -572,6 +572,36 @@ struct ActiveConversationPresentation: Equatable, Sendable {
     /// The rows this update adds are a paced reveal of a new row and fade in;
     /// otherwise (a burst, a page, a reload) they appear at once.
     var rowsArrive = false
+    /// What the title menu tells about the conversation.
+    var details: ConversationDetails = ConversationDetails()
+}
+
+/// The conversation's setting at a glance (the title menu): where it runs,
+/// who answers, and how full the Agent's context is.
+struct ConversationDetails: Equatable, Sendable {
+    var taskTitle: String?
+    var repositoryName: String?
+    var agentName: String = ""
+    var model: String?
+    var contextTokensUsed: Int?
+    var contextWindowTokens: Int?
+
+    /// "42% · 84k of 200k tokens", when the Host reports both numbers.
+    var contextSummary: String? {
+        guard let used = contextTokensUsed, let window = contextWindowTokens, window > 0 else { return nil }
+        let percent = Int((Double(used) / Double(window) * 100).rounded())
+        return "\(min(percent, 100))% · \(Self.tokens(used)) of \(Self.tokens(window)) tokens"
+    }
+
+    var contextFraction: Double? {
+        guard let used = contextTokensUsed, let window = contextWindowTokens, window > 0 else { return nil }
+        return min(1, Double(used) / Double(window))
+    }
+
+    static func tokens(_ count: Int) -> String {
+        count >= 1_000_000 ? String(format: "%.1fM", Double(count) / 1_000_000)
+            : count >= 1_000 ? "\(Int((Double(count) / 1_000).rounded()))k" : "\(count)"
+    }
 }
 
 /// The user's message while it is on its way (the desktop's "echo"): dimmed

@@ -117,4 +117,16 @@ extension GianClientStore {
         }
         return await service.previewFileReference(scope: scope, sessionID: session, reference: reference)
     }
+
+    /// A folder of the open conversation's workspace ("" is its root).
+    public func browseWorkspace(directory: String, after: String? = nil) async -> WorkspaceListingResponse {
+        guard let scope = readyScope(), let session = currentSessionID else { return .failed("Open the conversation first.") }
+        guard state.localConnectivity == .available, state.connection == .online else {
+            return .failed("Not connected to the Host. Try again once it's back.")
+        }
+        if let code = requireCapability(.fileRead) {
+            return code == .capabilityDenied ? .failed("The Host doesn't let this device read files.") : .unsupported
+        }
+        return await service.browseWorkspace(scope: scope, sessionID: session, directory: directory, after: after)
+    }
 }

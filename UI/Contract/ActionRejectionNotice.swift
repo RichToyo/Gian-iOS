@@ -7,6 +7,9 @@ import GianCore
 enum ActionRejectionNotice {
     static func message(for action: GianClientAction, code: RejectionCode) -> String? {
         guard isUserCommand(action) else { return nil }
+        if case .renameConversation = action, code == .staleOperation || code == .uncertainOutcome {
+            return "The title wasn't changed. Try again."
+        }
         switch code {
         case .offlineDraftRetained, .uncertainOutcome, .emptyDraft, .staleOperation, .scopeMismatch,
              .interactionNotPending, .invalidServerAddress, .serverIdentityChanged, .pairingQRInvalid,
@@ -36,7 +39,7 @@ enum ActionRejectionNotice {
         case .send, .stop, .mutateQueue, .respondToInteraction, .addDraftAttachment, .retryAttachmentUpload,
              .downloadAttachment, .setConversationModel, .setConversationThinking, .setConversationFast,
              .setConversationApprovalMode, .setAutoTranslation, .requestReadingTranslation, .retryTranslationText,
-             .retryTranslationSend, .sendOriginal, .retryUncertainCreate, .pageOlderTranscript:
+             .retryTranslationSend, .sendOriginal, .retryUncertainCreate, .pageOlderTranscript, .renameConversation:
             return true
         default:
             return false

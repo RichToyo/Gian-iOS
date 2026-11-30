@@ -121,6 +121,20 @@ struct RemoteMappingTests {
 
 @MainActor
 struct InteractionSubjectMappingTests {
+    @Test func aSessionKeepsItsContextUsage() throws {
+        let wire = WireValue.object([
+            "id": .string("00000000-0000-7000-8000-000000000091"), "revision": .string("r1"), "name": .string("Chat"),
+            "task_id": .null, "workspace_id": .string("00000000-0000-7000-8000-000000000092"),
+            "agent": .object(["id": .string("00000000-0000-7000-8000-000000000093"), "name": .string("Agent"), "proxy": .string("codex")]),
+            "status": .string("done"), "queue": .object(["revision": .string("q1"), "entries": .array([])]),
+            "updated_at": .string("2026-11-29T00:00:00Z"),
+            "context_tokens_used": .int(84_000), "context_window_tokens": .int(200_000),
+        ])
+        let record = try RemoteMapping.session(wire, host: try #require(HostID(rawValue: "00000000-0000-7000-8000-000000000094")))
+        #expect(record.contextTokensUsed == 84_000)
+        #expect(record.contextWindowTokens == 200_000)
+    }
+
     private func card(subject: String?) -> WireValue {
         var presentation: [String: WireValue] = [
             "title": .string("Run a command"), "description": .string("The Agent wants to run a command."), "risk": .string("medium"),

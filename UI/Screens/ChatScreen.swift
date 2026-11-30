@@ -62,11 +62,17 @@ struct ChatScreen: View {
     var host: HostItem? = nil
     /// Opens a file a reply links to (read-only, through the Host).
     var onOpenFileReference: (String) async -> FileReferencePreviewResponse = { _ in .unsupported }
+    /// Lists a folder of the conversation's workspace (Files).
+    var onBrowseWorkspace: (String, String?) async -> WorkspaceListingResponse = { _, _ in .unsupported }
+    var onRename: (String) -> Void = { _ in }
 
     @Environment(\.globalActionsAtBottom) private var globalActionsAtBottom
     @Environment(\.titlesLeading) private var titlesLeading
     @State private var previewedAttachment: (id: AttachmentID, name: String, data: Data)?
     @State private var openedFile: OpenedFile?
+    @State private var showsFiles = false
+    @State private var renaming = false
+    @State private var renameText = ""
 
     private struct OpenedFile: Identifiable {
         let reference: String
@@ -91,6 +97,15 @@ struct ChatScreen: View {
         .sheet(item: $openedFile) { file in
             FileReferenceSheet(reference: file.reference, load: onOpenFileReference, onClose: { openedFile = nil })
         }
+        .sheet(isPresented: $showsFiles) {
+            WorkspaceBrowserSheet(browse: onBrowseWorkspace, open: onOpenFileReference, onClose: { showsFiles = false })
+        }
+        .alert("Rename conversation", isPresented: $renaming) {
+            TextField("Title", text: $renameText)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { onRename(renameText) }
+                .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
         .safeAreaBar(edge: .bottom) {
             PresentationSurface { composerArea }
         }
@@ -108,7 +123,9 @@ struct ChatScreen: View {
                     transcriptSync: conversation.transcriptSync
                 )
                 HStack(spacing: 0) {
-                    HostScopedTitle(title: conversation.title, host: nil)
+                    ConversationTitleButton(title: conversation.title, details: conversation.details,
+                                            onRename: { renameText = conversation.title; renaming = true },
+                                            onFiles: { showsFiles = true })
                         .accessibilityIdentifier("conversation-title")
                         .layoutPriority(1)
                     ConversationTitleStatus(status: status, onRetryConnection: onRetrySynchronization,
