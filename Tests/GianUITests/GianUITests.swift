@@ -224,6 +224,79 @@ final class GianUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "Sending should dismiss the keyboard")
     }
 
+    /// Like a messaging app: tapping the field while reading older messages
+    /// jumps to the newest one, which then sits just above the keyboard.
+    func testFocusingTheComposerJumpsToTheLatestMessage() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments += ["-previewScript", "fullDirectory", "-previewReady",
+                                "-previewDestination", "chatLong"]
+        app.launch()
+        let message = app.textFields["Message"]
+        XCTAssertTrue(message.waitForExistence(timeout: 30))
+        let latest = app.staticTexts["Preview message 30"]
+        XCTAssertTrue(latest.waitForExistence(timeout: 10))
+        let transcript = app.scrollViews["transcript"]
+        for _ in 0..<3 { transcript.swipeDown() }
+        XCTAssertFalse(latest.isHittable, "Reading older messages first")
+        message.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertTrue(latest.isHittable, "Focusing should jump to the latest message. \(app.debugDescription)")
+        XCTAssertLessThanOrEqual(latest.frame.maxY, message.frame.minY + 1, "The latest message sits above the composer")
+        XCTAssertGreaterThan(latest.frame.maxY, message.frame.minY - 140, "…right above it, not somewhere higher up")
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "focus-latest"; shot.lifetime = .keepAlways; add(shot) }
+    }
+
+    /// The same with long replies of uneven height (lazily laid out), read
+    /// from far up: the jump must leave where the reader was. (This lazy
+    /// list's newest rows are often missing from the accessibility snapshot,
+    /// so the screenshot shows where it landed.)
+    func testFocusingTheComposerJumpsToTheLatestOfLongReplies() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments += ["-previewScript", "fullDirectory", "-previewReady",
+                                "-previewDestination", "chatLongReplies"]
+        app.launch()
+        let message = app.textFields["Message"]
+        XCTAssertTrue(message.waitForExistence(timeout: 30))
+        sleep(3)
+        let transcript = app.scrollViews["transcript"]
+        for _ in 0..<8 { transcript.swipeDown(velocity: .fast) }
+        let early = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Reply 4.'")).firstMatch
+        XCTAssertTrue(early.waitForExistence(timeout: 5) && early.isHittable, "Reading older replies first. \(app.debugDescription)")
+        message.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        sleep(1)
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "focus-latest-long"; shot.lifetime = .keepAlways; add(shot) }
+        // Before the fix the screen stayed on these older replies.
+        XCTAssertFalse(early.exists && early.isHittable, "Focusing should leave the older replies")
+        XCTAssertFalse(app.buttons["Jump to latest"].exists)
+    }
+
+    /// Like a messaging app: dragging the messages while typing puts the
+    /// keyboard away, and the draft stays.
+    func testDraggingTheMessagesHidesTheKeyboard() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments += ["-previewScript", "fullDirectory", "-previewReady",
+                                "-previewDestination", "chatLong"]
+        app.launch()
+        let message = app.textFields["Message"]
+        XCTAssertTrue(message.waitForExistence(timeout: 30))
+        message.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        message.typeText("Half a thought")
+        // A short drag down on the messages, well above the keyboard.
+        let transcript = app.scrollViews["transcript"]
+        let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.25))
+        start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 120)), withVelocity: .slow, thenHoldForDuration: 0)
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 3), "Dragging the messages should hide the keyboard")
+        XCTAssertEqual(message.value as? String, "Half a thought", "The draft stays")
+    }
+
     func testRunningConversationQueuesAndCanSendQueueNow() throws {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()

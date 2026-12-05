@@ -338,10 +338,14 @@ private struct TranscriptScroller: View {
                 .frame(maxWidth: .infinity)
             }
             .id(conversation.id)
+            .accessibilityIdentifier("transcript")
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(pinsLatest ? .bottom : .top, for: .sizeChanges)
             .scrollPosition(id: $visibleRowID, anchor: .top)
-            .scrollDismissesKeyboard(.interactively)
+            // Like a messaging app: dragging the messages puts the keyboard
+            // away at once (the draft stays). Interactively, it only moved
+            // once the finger reached it, so it seemed not to go at all.
+            .scrollDismissesKeyboard(.immediately)
             .onScrollGeometryChange(for: TranscriptScrollEdges.self) { geometry in
                 return TranscriptScrollEdges(
                     nearBottom: geometry.contentSize.height - geometry.visibleRect.maxY <= 64,
@@ -357,7 +361,7 @@ private struct TranscriptScroller: View {
                 // only when that fell short.
                 if previous.viewportHeight != value.viewportHeight || previous.contentHeight != value.contentHeight,
                    !pinsLatest || !value.nearBottom {
-                    followLatest(proxy, animated: false)
+                    followLatest(proxy)
                 }
             }
             // Older messages load on their own once the reader scrolls up to
@@ -373,7 +377,9 @@ private struct TranscriptScroller: View {
                 try? await Task.sleep(for: .seconds(12))
                 if !Task.isCancelled { awaitingOlderPage = false; olderPageAnchor = nil }
             }
-            .onScrollPhaseChange { _, phase in
+            .onScrollPhaseChange { old, phase in
+                let touching: (ScrollPhase) -> Bool = { $0 == .tracking || $0 == .interacting }
+                if touching(phase), !touching(old) { scroll.drags += 1 }
                 switch phase {
                 case .tracking, .interacting, .decelerating:
                     scroll.userScrolling = true
@@ -405,7 +411,7 @@ private struct TranscriptScroller: View {
                 if new.count - old.count >= 3, followsLatest, !scroll.userScrolling {
                     proxy.scrollTo("transcript-latest", anchor: .bottom)
                 } else if !pinsLatest || !scroll.nearBottom {
-                    followLatest(proxy, animated: false)
+                    followLatest(proxy)
                 }
             }
             .onChange(of: followsLatest) { _, follows in
@@ -426,7 +432,7 @@ private struct TranscriptScroller: View {
                 followsLatest = true
                 awaitingOlderPage = false
                 olderPageAnchor = nil
-                followLatest(proxy, animated: false, force: true)
+                jumpToLatest(proxy, animated: false)
             }
             .overlay(alignment: .bottomTrailing) {
                 if !followsLatest {
@@ -434,7 +440,7 @@ private struct TranscriptScroller: View {
                         followsLatest = true
                         awaitingOlderPage = false
                         olderPageAnchor = nil
-                        followLatest(proxy, animated: true, force: true)
+                        jumpToLatest(proxy, animated: true)
                     } label: {
                         Image(systemName: "arrow.down")
                             .frame(width: 44, height: 44)
@@ -450,34 +456,55 @@ private struct TranscriptScroller: View {
 
     /// Keeps the latest line in view while following, deferred a turn so the
     /// new layout exists. Following never animates: an animated scroll fights
-    /// a swipe that starts during it. Only Jump to latest glides, and size
-    /// changes during it wait instead of cutting it short. `force` is the
-    /// user's own request (send, focus, Jump to latest), even mid-fling.
-    private func followLatest(_ proxy: ScrollViewProxy, animated: Bool, force: Bool = false) {
+    /// a swipe that starts during it, and it waits out Jump to latest's glide.
+    /// Follows coalesce: one pending scroll at a time, so a streamed chunk
+    /// doesn't queue several that could land as a swipe starts.
+    private func followLatest(_ proxy: ScrollViewProxy) {
         let scroll = scroll
-        if animated { scroll.animationEnds = .now + 0.25 }
-        // Automatic follows coalesce: one pending scroll at a time, so a
-        // streamed chunk doesn't queue several that could land as a swipe starts.
-        let automatic = !force && !animated
-        if automatic {
-            // Not one queued during a swipe or fling: it would run as the
-            // scroll comes to rest and snap the view after the user let go.
-            guard !scroll.followPending, !scroll.userScrolling else { return }
-            scroll.followPending = true
-        }
-        func following() -> Bool { force || (followsLatest && !scroll.userScrolling && !awaitingOlderPage) }
+        // Not one queued during a swipe or fling: it would run as the
+        // scroll comes to rest and snap the view after the user let go.
+        guard !scroll.followPending, !scroll.userScrolling else { return }
+        scroll.followPending = true
         Task { @MainActor in
             await Task.yield()
-            if automatic { scroll.followPending = false }
-            guard following() else { return }
+            scroll.followPending = false
+            guard followsLatest, !scroll.userScrolling, !awaitingOlderPage, Date.now >= scroll.animationEnds else { return }
+            proxy.scrollTo("transcript-latest", anchor: .bottom)
+        }
+    }
+
+    /// The user's own request to see the newest message: Send, tapping the
+    /// message field, Jump to latest. One scroll isn't enough in a long chat:
+    /// rows that aren't laid out yet have estimated heights, so it stops
+    /// short, and the keyboard rising right after a tap moves the bottom
+    /// again (the top row held its place instead). So it keeps landing on
+    /// the latest line for a moment, and gives way as soon as the reader
+    /// drags or asks again.
+    private func jumpToLatest(_ proxy: ScrollViewProxy, animated: Bool) {
+        let scroll = scroll
+        scroll.jump += 1
+        let jump = scroll.jump
+        let drags = scroll.drags
+        // The top row the reader left would otherwise hold the layout: the
+        // scroll view kept it at the top, so the jump reached the bottom by
+        // offset while the screen still showed that row.
+        visibleRowID = nil
+        Task { @MainActor in
+            await Task.yield()
             if animated {
+                scroll.animationEnds = .now + 0.25
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("transcript-latest", anchor: .bottom) }
-                // Content that grew during the animation is caught up after it.
                 try? await Task.sleep(for: .milliseconds(250))
-                guard followsLatest, !scroll.userScrolling else { return }
+            }
+            // About as long as the keyboard takes to rise, then done.
+            for _ in 0..<16 {
+                // Even mid-fling (the jump stops it); not once the reader
+                // drags again or asks again.
+                guard scroll.jump == jump, scroll.drags == drags else { return }
+                // A fling the jump cut short ends "away from the bottom".
+                if !followsLatest { followsLatest = true }
                 proxy.scrollTo("transcript-latest", anchor: .bottom)
-            } else if force || Date.now >= scroll.animationEnds {
-                proxy.scrollTo("transcript-latest", anchor: .bottom)
+                try? await Task.sleep(for: .milliseconds(50))
             }
         }
     }
@@ -677,6 +704,10 @@ private struct QueueEditSheet: View {
 
 @MainActor
 private final class TranscriptScrollTracker {
+    /// Counts jumps to the latest message; a newer one (or a drag) ends the last.
+    var jump = 0
+    /// Counts touches that start dragging the transcript.
+    var drags = 0
     var nearBottom = true
     var userScrolling = false
     var followPending = false
