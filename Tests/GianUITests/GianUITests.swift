@@ -362,6 +362,86 @@ final class GianUITests: XCTestCase {
         XCTAssertTrue(renamed.waitForExistence(timeout: 10), "The title should change")
     }
 
+    /// Share to Gian from Photos: the extension saves the photo, and Gian
+    /// opens it as a new chat's draft. Drives Photos, so it runs only when
+    /// asked (TEST_RUNNER_GIAN_SHARE_CHECK=1).
+    func testSharingAPhotoOpensANewChatDraft() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["GIAN_SHARE_CHECK"] == "1", "Set TEST_RUNNER_GIAN_SHARE_CHECK=1")
+        XCUIDevice.shared.orientation = .portrait
+        let photos = XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow")
+        photos.launch()
+        XCTAssertTrue(photos.images.firstMatch.waitForExistence(timeout: 20), "Photos should show its library. \(photos.debugDescription)")
+        sleep(2)
+        // A fresh simulator's Photos first shows What's New.
+        if photos.buttons["Continue"].exists { photos.buttons["Continue"].tap(); sleep(1) }
+        // Photos' grid images report themselves as not hittable; tap the first one's middle.
+        // (Photos may reopen on the photo a previous run left open.)
+        let share = photos.buttons["Share"]
+        if !share.exists {
+            let first = photos.images.firstMatch.frame
+            photos.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: first.midX, dy: first.midY)).tap()
+        }
+        if !share.waitForExistence(timeout: 5) {
+            // A tap on an open photo hides its toolbar; another brings it back.
+            photos.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(share.waitForExistence(timeout: 10), "\(photos.debugDescription)")
+        share.tap()
+        var gian = photos.cells.matching(NSPredicate(format: "label == 'Gian'")).firstMatch
+        if !gian.waitForExistence(timeout: 10) {
+            gian = photos.buttons.matching(NSPredicate(format: "label == 'Gian'")).firstMatch
+        }
+        XCTAssertTrue(gian.waitForExistence(timeout: 5), "Gian should be in the share sheet. \(photos.debugDescription)")
+        gian.tap()
+        let save = photos.buttons["Save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 15), "The extension should open. \(photos.debugDescription)")
+        do { let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); shot.name = "share-sheet"; shot.lifetime = .keepAlways; add(shot) }
+        save.tap()
+        let done = photos.buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 10))
+        do { let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); shot.name = "share-saved"; shot.lifetime = .keepAlways; add(shot) }
+        done.tap()
+
+        let app = XCUIApplication()
+        app.launchArguments += ["-previewScript", "fullDirectory", "-previewReady"]
+        app.launch()
+        let attachment = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] 'Remove'")).firstMatch
+        XCTAssertTrue(attachment.waitForExistence(timeout: 20), "The new chat should hold the shared photo. \(app.debugDescription)")
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "share-draft"; shot.lifetime = .keepAlways; add(shot) }
+    }
+
+    /// Changes lists the repository's changed files with their line counts,
+    /// switches to the last turn's, and opens a file's coloured diff.
+    func testConversationChangesListAndDiff() throws {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments += ["-previewScript", "fullDirectory", "-previewReady", "-previewDestination", "chat"]
+        app.launch()
+        let title = app.buttons["conversation-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 30))
+        title.tap()
+        let changes = app.buttons["Changes"]
+        XCTAssertTrue(changes.waitForExistence(timeout: 5), "The details panel should offer Changes")
+        changes.tap()
+        let test = app.buttons.matching(NSPredicate(format: "label CONTAINS 'MooringLineTests.swift'")).firstMatch
+        XCTAssertTrue(test.waitForExistence(timeout: 10), "Uncommitted changes should list. \(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '2 files'")).firstMatch.exists)
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "changes-list"; shot.lifetime = .keepAlways; add(shot) }
+
+        app.buttons["Last turn"].tap()
+        XCTAssertTrue(test.waitForNonExistence(timeout: 10), "The last turn changed one file")
+        let source = app.buttons.matching(NSPredicate(format: "label CONTAINS 'MooringLine.swift'")).firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 5))
+        source.tap()
+        let added = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'static let limit = 95.0'")).firstMatch
+        XCTAssertTrue(added.waitForExistence(timeout: 10), "The diff should show the added line")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'diff --git'")).firstMatch.exists,
+                       "Git's header lines are left out")
+        do { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "changes-diff"; shot.lifetime = .keepAlways; add(shot) }
+        app.buttons["Done"].tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+    }
+
     /// An approval names what it approves (the command), and answering it
     /// leaves a line saying what was answered.
     func testApprovalShowsItsCommandAndAnswering() throws {

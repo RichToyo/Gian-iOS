@@ -241,6 +241,8 @@ final class LiveHostUITests: XCTestCase {
     /// Setup: server + enrollment token, then the Host's one-time code.
     private func connect(server: String, enrollmentToken: String, code: String) throws {
         app = XCUIApplication()
+        // Sending a message would otherwise ask for notifications.
+        app.launchArguments += ["-skipNotificationPrompt"]
         app.launch()
         let serverField = app.textFields.firstMatch
         XCTAssertTrue(serverField.waitForExistence(timeout: 15))

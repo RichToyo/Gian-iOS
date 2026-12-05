@@ -36,6 +36,18 @@ public protocol GianClientServicing: AnyObject {
     /// One page of a folder in the conversation's workspace (`file.tree`):
     /// names, references to open with `previewFileReference`, files or folders.
     func browseWorkspace(scope: ClientScope, sessionID: SessionID, directory: String, after: String?) async -> WorkspaceListingResponse
+    /// The conversation's repository changes (`git.read` `changed`).
+    func readChanges(scope: ClientScope, sessionID: SessionID, changeScope: ChangeScope) async -> ChangesResponse
+    /// One changed file's unified diff (`git.read` `diff`).
+    func readDiff(scope: ClientScope, sessionID: SessionID, file: ChangedFile, changeScope: ChangeScope) async -> FileDiffResponse
+    /// System notifications (`wire.push_v1`): this device on the connected
+    /// Host when its connection negotiated them, else nil.
+    func pushTarget(scope: ClientScope) -> PushTarget?
+    /// `push.configure`: the device's notice key and wanted events; nil key
+    /// turns notices from this Host off.
+    func configurePush(scope: ClientScope, key: Data?, keyID: String?, events: PushEvents) async -> PushSetupResponse
+    /// Registers (nil: removes) this device's APNs token for this Host with the Server.
+    func registerPushToken(scope: ClientScope, token: Data?, environment: PushTokenEnvironment, topic: String) async -> PushSetupResponse
 }
 
 public struct WorkspaceEntry: Sendable, Equatable, Identifiable {
@@ -72,6 +84,11 @@ extension GianClientServicing {
     public func agentLogo(scope: ClientScope, pluginID: String, variant: AgentLogoVariant) async -> AgentLogoResponse { .unsupported }
     public func previewFileReference(scope: ClientScope, sessionID: SessionID, reference: String) async -> FileReferencePreviewResponse { .unsupported }
     public func browseWorkspace(scope: ClientScope, sessionID: SessionID, directory: String, after: String?) async -> WorkspaceListingResponse { .unsupported }
+    public func readChanges(scope: ClientScope, sessionID: SessionID, changeScope: ChangeScope) async -> ChangesResponse { .unsupported }
+    public func readDiff(scope: ClientScope, sessionID: SessionID, file: ChangedFile, changeScope: ChangeScope) async -> FileDiffResponse { .unsupported }
+    public func pushTarget(scope: ClientScope) -> PushTarget? { nil }
+    public func configurePush(scope: ClientScope, key: Data?, keyID: String?, events: PushEvents) async -> PushSetupResponse { .unsupported }
+    public func registerPushToken(scope: ClientScope, token: Data?, environment: PushTokenEnvironment, topic: String) async -> PushSetupResponse { .unsupported }
     public func mutateQueue(scope: ClientScope, request: QueueMutationRequest) async -> CommandDispatchResponse {
         .failed(request.commandID, message: "Queue changes are not supported by this Host.")
     }

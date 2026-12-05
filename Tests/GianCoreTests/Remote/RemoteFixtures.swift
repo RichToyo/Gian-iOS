@@ -158,6 +158,9 @@ final class RemoteFixture {
             return try response(.object(["protocol": .string(RemoteBaseline.authProtocol), "access_token": .string("fixture-access"),
                 "expires_at": .int(milliseconds + 600_000), "device_id": .string(pairingID), "host_id": .string(hostID),
                 "crypto_connection_id": .string(cryptoID), "host_public_key": try RemotePublicKey(x963: hostSigning.publicKey.x963Representation).wire]))
+        case "/api/v1/devices/push-token":
+            guard request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-access" else { throw RemoteClientError.notAuthorized }
+            return try response(.object(["protocol": .string(RemoteBaseline.authProtocol), "ok": .bool(true)]))
         case "/api/v1/ws-tickets": return try response(.object(["protocol": .string(RemoteBaseline.authProtocol), "ticket": .string("fixture-ticket"), "expires_at": .int(milliseconds + 60_000)]))
         default: throw RemoteClientError.unsupported
         }

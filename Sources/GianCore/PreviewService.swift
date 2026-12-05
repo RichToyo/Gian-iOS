@@ -414,6 +414,50 @@ public final class PreviewGianClientService: GianClientServicing {
         return .entries(entries, hasMore: false)
     }
 
+    static let previewChanges: [ChangedFile] = [
+        ChangedFile(path: "Sources/MooringLine.swift", kind: .updated, added: 3, removed: 1),
+        ChangedFile(path: "Tests/MooringLineTests.swift", kind: .created, added: 9),
+    ]
+    static let previewDiffs: [String: String] = [
+        "Sources/MooringLine.swift": """
+            diff --git a/Sources/MooringLine.swift b/Sources/MooringLine.swift
+            --- a/Sources/MooringLine.swift
+            +++ b/Sources/MooringLine.swift
+            @@ -1,4 +1,6 @@
+             struct MooringLine {
+                 let tension: Double  // kN
+            -    var isSafe: Bool { tension < 95 }
+            +    /// Rated load, with a 5 kN margin.
+            +    static let limit = 95.0
+            +    var isSafe: Bool { tension < Self.limit }
+             }
+            """,
+        "Tests/MooringLineTests.swift": """
+            --- /dev/null
+            +++ b/Tests/MooringLineTests.swift
+            @@ -0,0 +1,9 @@
+            +import Testing
+            +
+            +struct MooringLineTests {
+            +    @Test func belowTheLimitIsSafe() {
+            +        #expect(MooringLine(tension: 90).isSafe)
+            +        #expect(!MooringLine(tension: 95).isSafe)
+            +    }
+            +}
+            +
+            """,
+    ]
+
+    public func readChanges(scope: ClientScope, sessionID: SessionID, changeScope: ChangeScope) async -> ChangesResponse {
+        _ = (scope, sessionID)
+        return .files(changeScope == .lastTurn ? [Self.previewChanges[0]] : Self.previewChanges)
+    }
+
+    public func readDiff(scope: ClientScope, sessionID: SessionID, file: ChangedFile, changeScope: ChangeScope) async -> FileDiffResponse {
+        _ = (scope, sessionID, changeScope)
+        return .diff(Self.previewDiffs[file.path] ?? "")
+    }
+
     public func previewFileReference(scope: ClientScope, sessionID: SessionID, reference: String) async -> FileReferencePreviewResponse {
         _ = (scope, sessionID)
         guard let text = Self.previewFiles[reference] else { return .failed("That file wasn't found in this conversation's repository.") }

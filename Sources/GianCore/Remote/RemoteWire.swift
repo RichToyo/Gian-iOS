@@ -7,7 +7,7 @@ enum RemoteWire {
     static let maxSnapshot = 4 * 1024 * 1024
     // Leaves ample room for base64 expansion and the JSON framing bound.
     static let chunkBytes = 128 * 1024
-    static let supportedFeatures: [KnownWireFeature] = [.snapshotParts, .transcriptPage, .hostLocale, .conversationTranslation, .sessionDirectoryV1]
+    static let supportedFeatures: [KnownWireFeature] = [.snapshotParts, .transcriptPage, .hostLocale, .conversationTranslation, .sessionDirectoryV1, .pushV1]
     static let knownErrors: Set<String> = [
         "AUTH_REQUIRED", "DEVICE_NOT_PAIRED", "DEVICE_REVOKED", "HOST_OFFLINE",
         "HOST_RESTARTED", "REMOTE_CAPABILITY_DENIED", "PROTOCOL_VERSION_UNSUPPORTED",

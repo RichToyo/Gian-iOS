@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000082 /* GianCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000081 /* GianCore */; };
 		A10000000000000000000083 /* GianCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000081 /* GianCore */; };
+		A100000000000000000000BA /* GianNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B0 /* GianNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A100000000000000000000CA /* GianShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A100000000000000000000C0 /* GianShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -26,12 +28,43 @@
 			remoteGlobalIDString = A10000000000000000000010;
 			remoteInfo = Gian;
 		};
+		A100000000000000000000BC /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A100000000000000000000B6;
+			remoteInfo = GianNotificationService;
+		};
+		A100000000000000000000CC /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A100000000000000000000C6;
+			remoteInfo = GianShare;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A100000000000000000000BB /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A100000000000000000000BA /* GianNotificationService.appex in Embed Foundation Extensions */,
+				A100000000000000000000CA /* GianShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A10000000000000000000040 /* Gian.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Gian.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000041 /* GianUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GianUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000042 /* GianAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GianAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A100000000000000000000B0 /* GianNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = GianNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A100000000000000000000C0 /* GianShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = GianShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -60,6 +93,21 @@
 			path = Tests/GianAppTests;
 			sourceTree = "<group>";
 		};
+		A100000000000000000000B1 /* NotificationService */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = NotificationService;
+			sourceTree = "<group>";
+		};
+		A100000000000000000000B2 /* Shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A100000000000000000000C1 /* ShareExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ShareExtension;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -86,6 +134,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A100000000000000000000B4 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A100000000000000000000C4 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -95,6 +157,9 @@
 				A10000000000000000000031 /* App */,
 				A10000000000000000000032 /* UI */,
 				A10000000000000000000033 /* Resources */,
+				A100000000000000000000B2 /* Shared */,
+				A100000000000000000000B1 /* NotificationService */,
+				A100000000000000000000C1 /* ShareExtension */,
 				A10000000000000000000034 /* GianUITests */,
 				A10000000000000000000035 /* GianAppTests */,
 				A10000000000000000000003 /* Products */,
@@ -107,6 +172,8 @@
 				A10000000000000000000040 /* Gian.app */,
 				A10000000000000000000041 /* GianUITests.xctest */,
 				A10000000000000000000042 /* GianAppTests.xctest */,
+				A100000000000000000000B0 /* GianNotificationService.appex */,
+				A100000000000000000000C0 /* GianShare.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -121,15 +188,19 @@
 				A10000000000000000000050 /* Sources */,
 				A10000000000000000000051 /* Frameworks */,
 				A10000000000000000000052 /* Resources */,
+				A100000000000000000000BB /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A100000000000000000000BD /* PBXTargetDependency */,
+				A100000000000000000000CD /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000031 /* App */,
 				A10000000000000000000032 /* UI */,
 				A10000000000000000000033 /* Resources */,
+				A100000000000000000000B2 /* Shared */,
 			);
 			name = Gian;
 			packageProductDependencies = (
@@ -186,6 +257,52 @@
 			productReference = A10000000000000000000042 /* GianAppTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		A100000000000000000000B6 /* GianNotificationService */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A100000000000000000000B7 /* Build configuration list for PBXNativeTarget "GianNotificationService" */;
+			buildPhases = (
+				A100000000000000000000B3 /* Sources */,
+				A100000000000000000000B4 /* Frameworks */,
+				A100000000000000000000B5 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A100000000000000000000B1 /* NotificationService */,
+				A100000000000000000000B2 /* Shared */,
+			);
+			name = GianNotificationService;
+			packageProductDependencies = (
+			);
+			productName = GianNotificationService;
+			productReference = A100000000000000000000B0 /* GianNotificationService.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		A100000000000000000000C6 /* GianShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A100000000000000000000C7 /* Build configuration list for PBXNativeTarget "GianShare" */;
+			buildPhases = (
+				A100000000000000000000C3 /* Sources */,
+				A100000000000000000000C4 /* Frameworks */,
+				A100000000000000000000C5 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A100000000000000000000C1 /* ShareExtension */,
+				A100000000000000000000B2 /* Shared */,
+			);
+			name = GianShare;
+			packageProductDependencies = (
+			);
+			productName = GianShare;
+			productReference = A100000000000000000000C0 /* GianShare.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -206,6 +323,12 @@
 					A10000000000000000000021 = {
 						CreatedOnToolsVersion = 26.0;
 						TestTargetID = A10000000000000000000010;
+					};
+					A100000000000000000000B6 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+					A100000000000000000000C6 = {
+						CreatedOnToolsVersion = 26.0;
 					};
 				};
 			};
@@ -229,6 +352,8 @@
 				A10000000000000000000010 /* Gian */,
 				A10000000000000000000020 /* GianUITests */,
 				A10000000000000000000021 /* GianAppTests */,
+				A100000000000000000000B6 /* GianNotificationService */,
+				A100000000000000000000C6 /* GianShare */,
 			);
 		};
 /* End PBXProject section */
@@ -249,6 +374,20 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A10000000000000000000058 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A100000000000000000000B5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A100000000000000000000C5 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -279,6 +418,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A100000000000000000000B3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A100000000000000000000C3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -291,6 +444,16 @@
 			isa = PBXTargetDependency;
 			target = A10000000000000000000010 /* Gian */;
 			targetProxy = A10000000000000000000092 /* PBXContainerItemProxy */;
+		};
+		A100000000000000000000BD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A100000000000000000000B6 /* GianNotificationService */;
+			targetProxy = A100000000000000000000BC /* PBXContainerItemProxy */;
+		};
+		A100000000000000000000CD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A100000000000000000000C6 /* GianShare */;
+			targetProxy = A100000000000000000000CC /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -416,6 +579,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/Gian.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
@@ -448,6 +612,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Config/Gian.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
@@ -548,6 +713,110 @@
 			};
 			name = Release;
 		};
+		A100000000000000000000B8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/NotificationService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Config/NotificationService-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Gian Notifications";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.gian.ios.NotificationService;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A100000000000000000000B9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/NotificationService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Config/NotificationService-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Gian Notifications";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.gian.ios.NotificationService;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A100000000000000000000C8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/Share.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Config/Share-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = Gian;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.gian.ios.Share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A100000000000000000000C9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/Share.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Config/Share-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = Gian;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.gian.ios.Share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -583,6 +852,24 @@
 			buildConfigurations = (
 				A10000000000000000000066 /* Debug */,
 				A10000000000000000000067 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A100000000000000000000B7 /* Build configuration list for PBXNativeTarget "GianNotificationService" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000000000000000000B8 /* Debug */,
+				A100000000000000000000B9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A100000000000000000000C7 /* Build configuration list for PBXNativeTarget "GianShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000000000000000000C8 /* Debug */,
+				A100000000000000000000C9 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

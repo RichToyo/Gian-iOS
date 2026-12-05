@@ -4,8 +4,8 @@ import GianCore
 /// Settings bound to the contract: Done, Server (address; "Change server…"
 /// asks for the new address with Cancel first and only then signs out; a
 /// confirmed Sign out via `.logout`), paired Hosts list with Add Host, Appearance (UI-local preference), and the evictable
-/// attachment cache (`.clearAttachmentCache`). There are intentionally no
-/// OS-notification entries.
+/// attachment cache (`.clearAttachmentCache`), and system notifications
+/// (only in the live app, which provides `PushNotifications`).
 ///
 /// The current Host can be removed (`.removeCurrentHost`, confirmed first).
 /// No offline-history clear action and no cache-size query exist in the
@@ -38,6 +38,7 @@ struct SettingsScreen: View {
     var addHost = AddHostPresentation()
     var onRemoveCurrentHost: () -> Void = {}
 
+    @Environment(PushNotifications.self) private var push: PushNotifications?
     @State private var confirmsSignOut = false
     @State private var confirmsRemoveHost = false
     @State private var changesServer = false
@@ -47,6 +48,7 @@ struct SettingsScreen: View {
         List {
             serverSection
             hostsSection
+            if let push, push.isAttached { NotificationsSection(push: push) }
             appearanceSection
             storageSection
         }
@@ -148,6 +150,44 @@ struct SettingsScreen: View {
             }
             Button("Clear cached attachments", action: onEvictAttachmentCache)
                 .accessibilityHint("Re-downloads attachments when needed; drafts and history are kept")
+        }
+    }
+}
+
+/// Settings › Notifications: allow them, and which events notify. A Host
+/// on an older Gian (0.6.17 or earlier) never sends any.
+private struct NotificationsSection: View {
+    @Bindable var push: PushNotifications
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Section {
+            switch push.authorization {
+            case .notDetermined:
+                Button("Turn on notifications", systemImage: "bell.badge") {
+                    Task { await push.requestAuthorization() }
+                }
+            case .denied:
+                Button("Allow in iOS Settings", systemImage: "gear") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                }
+            default:
+                Toggle("Finished", isOn: $push.events.completed)
+                Toggle("Waiting for you", isOn: $push.events.waiting)
+                Toggle("Failed", isOn: $push.events.failed)
+            }
+        } header: {
+            Text("Notifications")
+        } footer: {
+            Text(footer)
+        }
+    }
+
+    private var footer: String {
+        switch push.authorization {
+        case .denied: "Notifications for Gian are off in iOS Settings."
+        case .notDetermined: "Know when a reply finishes or needs you while Gian is closed."
+        default: "When a conversation finishes, needs your approval or answer, or fails while Gian is closed. They follow the Host's own notification settings too. The Host encrypts them for this iPhone; the Server can't read them."
         }
     }
 }

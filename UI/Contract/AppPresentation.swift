@@ -39,6 +39,7 @@ final class AppPresentation {
     private(set) var agentLogos: [String: AgentLogoImages] = [:]
     private(set) var logoTrigger: AgentLogoTrigger
     private(set) var optionsTrigger: AgentOptionsTrigger
+    private(set) var pushTrigger: PushTrigger
     private(set) var restorationHint: RestorationHintSelection
     /// The transcript's attachments as shown. Read here, not through the store
     /// from inside message views, which would make each of them re-render on
@@ -114,6 +115,7 @@ final class AppPresentation {
         composer = state.composer
         logoTrigger = AgentLogoTrigger(store)
         optionsTrigger = AgentOptionsTrigger(store)
+        pushTrigger = PushTrigger(store)
         restorationHint = RestorationHintSelection(state)
         sync(store)
     }
@@ -265,6 +267,7 @@ final class AppPresentation {
         assign(\.agentLogos, state.agentLogos)
         assign(\.logoTrigger, AgentLogoTrigger(store))
         assign(\.optionsTrigger, AgentOptionsTrigger(store))
+        assign(\.pushTrigger, PushTrigger(store))
         assign(\.restorationHint, RestorationHintSelection(state))
         assign(\.banner, StoreProjection.banner(state))
     }

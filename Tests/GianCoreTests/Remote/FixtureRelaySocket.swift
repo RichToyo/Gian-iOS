@@ -38,6 +38,10 @@ final class FixtureRelaySocket: RemoteWebSocket {
     var downloadKinds: [String] = []
     var sendDeliveryState: String?
     var directoryEnabled = false
+    /// Negotiates `wire.push_v1` (a Host from before push notices doesn't).
+    var pushEnabled = true
+    /// An older Host: git.read only for exported executions.
+    var gitDenied = false
     var directoryReplies: [WireValue] = []
     var holdDirectoryReplies = false
     var heldDirectoryCommands: [WireValue] = []
@@ -131,6 +135,7 @@ final class FixtureRelaySocket: RemoteWebSocket {
         case "hello":
             advertisedFeatures = try message.array("capabilities")
             let negotiated = advertisedFeatures.filter { directoryEnabled || $0 != .string(KnownWireFeature.sessionDirectoryV1.rawValue) }
+                .filter { pushEnabled || $0 != .string(KnownWireFeature.pushV1.rawValue) }
             try push(.object(["type": .string("hello.ok"), "protocol": .string(RemoteBaseline.remoteProtocol), "host_version": .string("fixture/1"),
                 "host_generation": .string(fixture.generation), "connection_id": .string(fixture.cryptoID), "negotiated_major_version": .int(1),
                 "negotiated_minor_version": .int(helloMinor), "negotiated_capabilities": .array(negotiated), "server_time": .int(fixture.milliseconds)]))
@@ -224,6 +229,20 @@ final class FixtureRelaySocket: RemoteWebSocket {
                 try push(.object(["type": .string("event"), "host_generation": .string(fixture.generation), "event_sequence": .int(eventSequence),
                     "event": .object(["kind": .string("translation.updated"), "session_id": .string(fixture.sessionID), "upsert": record, "request_id": message["params"]["request_id"]])]))
             case "translation.cancel": result = .object(["ok": .bool(true)])
+            case "push.configure": result = .object(["enabled": message["params"]["enabled"]])
+            case "git.read":
+                if gitDenied {
+                    try push(.object(["type": .string("command.result"), "command_id": .string(id), "attempt_id": message["attempt_id"], "ok": .bool(false),
+                        "error": .object(["code": .string("REMOTE_CAPABILITY_DENIED"), "message": .string("exported executions only")])]))
+                    return
+                }
+                let answer: WireValue = try message["params"].string("operation") == "diff"
+                    ? .object(["diff": .string("@@ -1 +1 @@\n-old\n+new\n")])
+                    : .array([.object(["path": .string("Sources/App.swift"), "kind": .string("update"), "staged": .bool(false),
+                                       "added": .int(2), "removed": .int(1)]),
+                              .object(["path": .string("notes/new.md"), "kind": .string("create"), "staged": .bool(true),
+                                       "added": .int(4), "removed": .int(0), "root": .string("/other"), "external": .bool(true)])])
+                result = .object(["result_json": .string(String(decoding: try answer.encoded(), as: UTF8.self))])
             case "file.preview":
                 result = .object(["transfer_id": .string(fixture.service.newID()), "preview_max_bytes": .int(1024 * 1024),
                     "file": .object(["id": message["params"]["handle_id"], "session_id": .string(fixture.sessionID), "name": .string("fixture.txt"),

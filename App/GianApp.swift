@@ -13,6 +13,7 @@ import GianCore
 /// manufactures authorization.
 @main
 struct GianApp: App {
+    @UIApplicationDelegateAdaptor(GianAppDelegate.self) private var appDelegate
     private let liveClient: GianLiveClient?
     private let previewStore: GianClientStore?
     private let bootstrapError: GianAppComposition.BootstrapError?
@@ -30,6 +31,7 @@ struct GianApp: App {
         do {
             let client = try GianAppComposition.makeLiveClient()
             client.start()
+            PushNotifications.shared.attach(client.store)
             self.liveClient = client
             self.bootstrapError = nil
         } catch let error as GianAppComposition.BootstrapError {

@@ -118,6 +118,25 @@ extension GianClientStore {
         return await service.previewFileReference(scope: scope, sessionID: session, reference: reference)
     }
 
+    /// The open conversation's repository changes.
+    public func readChanges(_ changeScope: ChangeScope) async -> ChangesResponse {
+        guard let scope = readyScope(), let session = currentSessionID else { return .failed("Open the conversation first.") }
+        guard state.localConnectivity == .available, state.connection == .online else {
+            return .failed("Not connected to the Host. Try again once it's back.")
+        }
+        if requireCapability(.sessionRead) != nil { return .unsupported }
+        return await service.readChanges(scope: scope, sessionID: session, changeScope: changeScope)
+    }
+
+    public func readDiff(_ file: ChangedFile, changeScope: ChangeScope) async -> FileDiffResponse {
+        guard let scope = readyScope(), let session = currentSessionID else { return .failed("Open the conversation first.") }
+        guard state.localConnectivity == .available, state.connection == .online else {
+            return .failed("Not connected to the Host. Try again once it's back.")
+        }
+        if requireCapability(.sessionRead) != nil { return .unsupported }
+        return await service.readDiff(scope: scope, sessionID: session, file: file, changeScope: changeScope)
+    }
+
     /// A folder of the open conversation's workspace ("" is its root).
     public func browseWorkspace(directory: String, after: String? = nil) async -> WorkspaceListingResponse {
         guard let scope = readyScope(), let session = currentSessionID else { return .failed("Open the conversation first.") }

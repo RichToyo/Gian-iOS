@@ -64,6 +64,9 @@ struct ChatScreen: View {
     var onOpenFileReference: (String) async -> FileReferencePreviewResponse = { _ in .unsupported }
     /// Lists a folder of the conversation's workspace (Files).
     var onBrowseWorkspace: (String, String?) async -> WorkspaceListingResponse = { _, _ in .unsupported }
+    /// The repository's changes and a file's diff (Changes).
+    var onReadChanges: (ChangeScope) async -> ChangesResponse = { _ in .unsupported }
+    var onReadDiff: (ChangedFile, ChangeScope) async -> FileDiffResponse = { _, _ in .unsupported }
     var onRename: (String) -> Void = { _ in }
 
     @Environment(\.globalActionsAtBottom) private var globalActionsAtBottom
@@ -71,6 +74,7 @@ struct ChatScreen: View {
     @State private var previewedAttachment: (id: AttachmentID, name: String, data: Data)?
     @State private var openedFile: OpenedFile?
     @State private var showsFiles = false
+    @State private var showsChanges = false
     @State private var renaming = false
     @State private var renameText = ""
 
@@ -100,6 +104,9 @@ struct ChatScreen: View {
         .sheet(isPresented: $showsFiles) {
             WorkspaceBrowserSheet(browse: onBrowseWorkspace, open: onOpenFileReference, onClose: { showsFiles = false })
         }
+        .sheet(isPresented: $showsChanges) {
+            ChangesSheet(read: onReadChanges, diff: onReadDiff, onClose: { showsChanges = false })
+        }
         .alert("Rename conversation", isPresented: $renaming) {
             TextField("Title", text: $renameText)
             Button("Cancel", role: .cancel) {}
@@ -125,7 +132,8 @@ struct ChatScreen: View {
                 HStack(spacing: 0) {
                     ConversationTitleButton(title: conversation.title, details: conversation.details,
                                             onRename: { renameText = conversation.title; renaming = true },
-                                            onFiles: { showsFiles = true })
+                                            onFiles: { showsFiles = true },
+                                            onChanges: { showsChanges = true })
                         .accessibilityIdentifier("conversation-title")
                         .layoutPriority(1)
                     ConversationTitleStatus(status: status, onRetryConnection: onRetrySynchronization,

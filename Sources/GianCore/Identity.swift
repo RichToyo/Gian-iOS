@@ -36,6 +36,8 @@ public enum KnownWireFeature: String, Sendable, Equatable, CaseIterable {
     case hostLocale = "wire.host_locale"
     case conversationTranslation = "wire.conversation_translation"
     case sessionDirectoryV1 = "wire.session_directory_v1"
+    /// Encrypted system notifications (`push.configure`; Gian after 0.6.17).
+    case pushV1 = "wire.push_v1"
 }
 
 public enum BusinessCapability: String, Sendable, Equatable, CaseIterable {

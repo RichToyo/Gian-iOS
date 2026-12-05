@@ -33,6 +33,20 @@ struct AgentOptionsTrigger: Equatable {
     }
 }
 
+/// When to check the connected Host's notification settings: per Host,
+/// once it is connected, and when Hosts are added or removed.
+struct PushTrigger: Equatable {
+    let host: HostID?
+    let online: Bool
+    let hosts: [HostID]
+
+    @MainActor init(_ store: GianClientStore) {
+        host = store.state.currentHostID
+        online = store.mutationsReady && store.state.connection == .online
+        hosts = store.state.hosts.map(\.id)
+    }
+}
+
 struct RestorationHintSelection: Equatable {
     let phase: ClientPhase
     let server: ServerAddress?
@@ -76,6 +90,7 @@ struct AppRootView: View {
     var body: some View {
         content
             .environment(\.agentLogoImages, presentation.agentLogos)
+            .environment(PushNotifications.shared)
             .task {
                 await observeConnectivity()
             }
@@ -94,11 +109,24 @@ struct AppRootView: View {
                 let trigger = presentation.optionsTrigger
                 if trigger.ready, let agent = trigger.agent { _ = await store.dispatch(.loadAgentOptions(agent)) }
             }
+            // Shared to Gian while it was closed (or before a Host was paired).
+            .task(id: presentation.phase) {
+                showThumbnails(await SharedInboxIntake.deliver(to: store))
+            }
+            .onChange(of: presentation.pushTrigger) { _, _ in
+                PushNotifications.shared.connectionChanged()
+            }
+            .onChange(of: presentation.navigation.destination) { _, destination in
+                if case .conversation(let id) = destination { PushNotifications.shared.conversationOpened(id) }
+            }
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
                     backgroundGrace.cancel()
                     dispatch(.setForeground(.foreground))
+                    // Notifications may have been turned on or off in iOS Settings.
+                    Task { await PushNotifications.shared.refreshAuthorization() }
+                    Task { showThumbnails(await SharedInboxIntake.deliver(to: store)) }
                 case .inactive:
                     // Notification Center, the app switcher, a Face ID sheet:
                     // stay connected, but save now in case the app is closed.
@@ -113,6 +141,15 @@ struct AppRootView: View {
             .onChange(of: presentation.restorationHint) { _, selection in
                 recordRestorationHint(selection)
             }
+    }
+
+    /// Shared images' thumbnails, keyed like the picker's (SHA-256 hex).
+    private func showThumbnails(_ files: [SharedFile]) {
+        for file in files where file.mime.hasPrefix("image/") {
+            guard let image = UIImage(data: file.data) else { continue }
+            let digest = SHA256.hash(data: file.data).map { String(format: "%02x", $0) }.joined()
+            thumbnails[digest] = Image(uiImage: image)
+        }
     }
 
     @ViewBuilder
@@ -145,7 +182,10 @@ struct AppRootView: View {
                 onRetryTranscriptSync: { dispatch(.retryTranscriptSync) },
                 onToggleAutomaticTranslation: { dispatch(.setAutoTranslation(enabled: $0)) },
                 onEditDraft: { dispatch(.editDraftText($0)) },
-                onSend: { dispatch(.send) },
+                onSend: {
+                    dispatch(.send)
+                    PushNotifications.shared.askAfterFirstMessage()
+                },
                 onStop: { dispatch(.stop) },
                 onMutateQueue: { dispatch(.mutateQueue($0)) },
                 onRecoverQueue: { dispatch(.recoverQueueCommand) },
@@ -170,6 +210,8 @@ struct AppRootView: View {
                 onOpenFileReference: { await store.previewFileReference($0) },
                 onRemoveCurrentHost: { dispatch(.removeCurrentHost) },
                 onBrowseWorkspace: { await store.browseWorkspace(directory: $0, after: $1) },
+                onReadChanges: { await store.readChanges($0) },
+                onReadDiff: { await store.readDiff($0, changeScope: $1) },
                 onRenameConversation: { dispatch(.renameConversation($0)) },
                 onRespondToInteraction: { dispatch(.respondToInteraction($0, actionID: $1, values: $2)) },
                 onRequestTranslation: { dispatch(.requestReadingTranslation(sourceID: $0, text: $1)) },

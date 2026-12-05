@@ -54,6 +54,8 @@ struct AdaptiveRoot: View {
     var onOpenFileReference: (String) async -> FileReferencePreviewResponse = { _ in .unsupported }
     var onRemoveCurrentHost: () -> Void = {}
     var onBrowseWorkspace: (String, String?) async -> WorkspaceListingResponse = { _, _ in .unsupported }
+    var onReadChanges: (ChangeScope) async -> ChangesResponse = { _ in .unsupported }
+    var onReadDiff: (ChangedFile, ChangeScope) async -> FileDiffResponse = { _, _ in .unsupported }
     var onRenameConversation: (String) -> Void = { _ in }
     var onRespondToInteraction: (InteractionID, ActionID, [String: InteractionValue]) -> Void = { _, _, _ in }
     var onRequestTranslation: (String, String) -> Void = { _, _ in }
@@ -434,6 +436,8 @@ struct AdaptiveRoot: View {
                 host: currentHost,
                 onOpenFileReference: onOpenFileReference,
                 onBrowseWorkspace: onBrowseWorkspace,
+                onReadChanges: onReadChanges,
+                onReadDiff: onReadDiff,
                 onRename: onRenameConversation
             )
         } else {

@@ -2,12 +2,13 @@ import SwiftUI
 import GianCore
 
 /// The chat title, which opens the conversation's details: where it runs,
-/// who answers, how full the Agent's context is, and Rename and Files.
+/// who answers, how full the Agent's context is, and Rename, Files and Changes.
 struct ConversationTitleButton: View {
     let title: String
     let details: ConversationDetails
     var onRename: () -> Void
     var onFiles: () -> Void
+    var onChanges: () -> Void = {}
 
     @State private var showsDetails = false
 
@@ -23,11 +24,12 @@ struct ConversationTitleButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
-        .accessibilityHint("Shows the conversation's details, Rename and Files")
+        .accessibilityHint("Shows the conversation's details, Rename, Files and Changes")
         .popover(isPresented: $showsDetails) {
             ConversationDetailsPanel(details: details,
                                      onRename: { showsDetails = false; onRename() },
-                                     onFiles: { showsDetails = false; onFiles() })
+                                     onFiles: { showsDetails = false; onFiles() },
+                                     onChanges: { showsDetails = false; onChanges() })
                 .presentationCompactAdaptation(.popover)
         }
     }
@@ -37,6 +39,7 @@ struct ConversationDetailsPanel: View {
     let details: ConversationDetails
     var onRename: () -> Void
     var onFiles: () -> Void
+    var onChanges: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -59,6 +62,7 @@ struct ConversationDetailsPanel: View {
             Divider()
             action("Rename…", systemImage: "pencil", action: onRename)
             action("Files", systemImage: "folder.badge.gearshape", action: onFiles)
+            action("Changes", systemImage: "plusminus", action: onChanges)
         }
         .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
         .accessibilityIdentifier("conversation-details")
