@@ -221,6 +221,10 @@ struct RemoteBotsTests {
         let task = try RemoteMapping.transcript(user(.object(["bot_id": .string(BotWire.botID)])))
         #expect(task.bot == TranscriptBotMarker(botID: BotID(rawValue: BotWire.botID)!, parts: nil))
         #expect(try RemoteMapping.transcript(user(.object(["bot_id": .string(BotWire.botID), "parts": .array([])]))).bot?.parts == [])
+        // A message that held only attachments has no words (82da7f1).
+        let attachmentsOnly = try RemoteMapping.transcript(user(.object(["bot_id": .string(BotWire.botID), "parts": .array([
+            .object(["type": .string("owner"), "id": .string(BotWire.partID), "text": .string("")])])])))
+        #expect(attachmentsOnly.bot?.parts == [.owner(id: BotWire.partID, text: "")])
         // Unknown tags, unknown part types, extra fields and explicit nulls fail closed.
         for bad in [
             WireValue.object(["bot_id": .string(BotWire.botID), "parts": .array([.object(["type": .string("note"), "id": .string(BotWire.noteID),
@@ -228,8 +232,8 @@ struct RemoteBotsTests {
             .object(["bot_id": .string(BotWire.botID), "parts": .array([.object(["type": .string("card"), "id": .string(BotWire.noteID)])])]),
             .object(["bot_id": .string(BotWire.botID), "extra": .bool(true)]),
             .object(["bot_id": .string(BotWire.botID), "parts": .null]),
-            .object(["bot_id": .string(BotWire.botID), "parts": .array([.object(["type": .string("owner"), "id": .string(BotWire.partID),
-                "text": .string("")])])]),
+            .object(["bot_id": .string(BotWire.botID), "parts": .array([.object(["type": .string("note"), "id": .string(BotWire.noteID),
+                "tag": .string("worker"), "text": .string("")])])]),
         ] {
             #expect(throws: RemoteClientError.invalidPayload) { try RemoteMapping.transcript(user(bad)) }
         }

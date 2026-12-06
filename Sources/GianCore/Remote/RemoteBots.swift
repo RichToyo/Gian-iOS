@@ -1,8 +1,8 @@
 import Foundation
 
-// Remote bots, `wire.bots_v1` (Gian-Dev docs/remote-bots.md, v1 d9321f8;
-// @gian/remote-protocol bots.ts). Every object is closed; a field the
-// contract doesn't list is a protocol error.
+// Remote bots, `wire.bots_v1` (Gian-Dev docs/remote-bots.md, v1 as of
+// 82da7f1; @gian/remote-protocol bots.ts). Every object is closed; a field
+// the contract doesn't list is a protocol error.
 
 extension WireValue {
     /// An optional field that is either absent or a value: the contract's
@@ -66,7 +66,8 @@ extension RemoteMapping {
         switch try value.string("type", maximum: 32) {
         case "owner":
             try value.closed(["type", "id", "text"])
-            return .owner(id: try value.identifier("id"), text: try value.nonEmptyString("text"))
+            // Empty when the message held only attachments (they ride on the item).
+            return .owner(id: try value.identifier("id"), text: try value.string("text"))
         case "note":
             try value.closed(["type", "id", "tag", "text"], optional: ["session_id"])
             let session: SessionID? = try value.presentOptional("session_id") == nil ? nil : try value.scoped("session_id")

@@ -111,7 +111,8 @@ public enum BotTag: String, Sendable, Equatable, Codable, CaseIterable {
 /// bot's own record. `id` is the bot event id; an `owner` part's id is the
 /// `delivery_id` that `session.send` returned.
 public enum BotPart: Sendable, Equatable, Codable, Identifiable {
-    /// The owner's words, exactly as typed.
+    /// The owner's words, exactly as typed; empty when the message held only
+    /// attachments (they ride on the transcript item).
     case owner(id: String, text: String)
     /// One line: a Worker's report, an approval the bot gave, a follow-up…
     /// `sessionID` is the Worker conversation it is about.
