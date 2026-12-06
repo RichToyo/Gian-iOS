@@ -17,8 +17,11 @@ struct DirectoryContent: View {
     var connectionNotice: ListConnectionNotice? = nil
     var onRetryConnection: () -> Void = {}
     var onAddHost: () -> Void = {}
+    /// Opens a bot's conversation (its row in Bots).
+    var onOpenBot: (BotID) -> Void = { _ in }
 
     @State private var collapsedGroups: Set<String> = []
+    private static let botsGroup = "bots-section"
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -27,6 +30,19 @@ struct DirectoryContent: View {
                     Color.clear.frame(height: 0).id("directory-top")
                     DelayedConnectionNotice(notice: connectionNotice) { notice in
                         ListConnectionNoticeView(notice: notice, onRetry: onRetryConnection, onPair: onAddHost)
+                    }
+                    // The Host's bots come first, above Tasks or Repos.
+                    if !directory.bots.isEmpty {
+                        DirectoryGroupHeader(title: "Bots", count: directory.bots.count,
+                                             isExpanded: expansionBinding(for: Self.botsGroup),
+                                             noun: directory.bots.count == 1 ? "bot" : "bots")
+                        if !collapsedGroups.contains(Self.botsGroup) {
+                            ForEach(directory.bots) { bot in
+                                BotRow(item: bot, isSelected: bot.sessionID != nil && bot.sessionID == selectedConversationID,
+                                       isLive: connectionNotice == nil, onSelect: { onOpenBot(bot.id) })
+                                    .equatable()
+                            }
+                        }
                     }
                     if let result = directory.temporarySearchResult,
                        currentPage.phase != .denied, currentPage.phase != .unsupported {

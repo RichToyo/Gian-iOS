@@ -175,8 +175,10 @@ enum StoreProjection {
         let showsRepos = showsRows(for: state.directory.reposPage)
         let showsSearch = showsRows(for: state.directory.searchPage)
         let temporaryID = state.directory.temporarySearchResult?.id
-        let created = state.directory.temporaryCreatedResults.filter { $0.id != temporaryID }
-        let temporaryIDs = Set(created.map(\.id)).union(temporaryID.map { [$0] } ?? [])
+        // A bot's conversation is its row in Bots, not listed again below.
+        let botSessions = botSessionIDs(state)
+        let created = state.directory.temporaryCreatedResults.filter { $0.id != temporaryID && !botSessions.contains($0.id) }
+        let temporaryIDs = Set(created.map(\.id)).union(temporaryID.map { [$0] } ?? []).union(botSessions)
         // Rows show their time to the minute, and carry it so: a streaming
         // reply moves the exact time with every chunk, which would otherwise
         // re-render the list each time. Repos sort by the exact time first.
@@ -220,7 +222,8 @@ enum StoreProjection {
             timeFilter: state.navigation.directoryView == .tasks ? state.directory.tasksTimeFilter : state.directory.reposTimeFilter,
             temporarySearchResult: state.directory.temporarySearchResult.map(shownRow),
             temporarySearchGeneration: state.directory.temporarySearchGeneration,
-            temporaryCreatedResults: created.map(shownRow)
+            temporaryCreatedResults: created.map(shownRow),
+            bots: botRows(state)
         )
     }
 
@@ -322,10 +325,33 @@ enum StoreProjection {
         agentName: String,
         now: Date,
         isTurnActive: Bool = false,
+        bot: BotTranscriptContext? = nil,
         calendar: Calendar = .current
     ) -> [TranscriptRow] {
         var rows: [TranscriptRow] = []
         var lastDay: Date?
+        /// Rows standing for part of an item (a delivery's owner messages), by turn.
+        var partTurns: [TranscriptItemID: Int] = [:]
+        // A bot chat: its record lines go among the items at their times.
+        var notes = bot?.chat?.notes ?? []
+        func addNotes(before date: Date?) {
+            while let note = notes.first, date.map({ note.at < $0 }) ?? true {
+                notes.removeFirst()
+                let day = calendar.startOfDay(for: note.at)
+                if day != lastDay {
+                    lastDay = day
+                    rows.append(.timeMarker(id: "day-\(day.timeIntervalSince1970)-note-\(note.part.id)",
+                                            label: dayLabel(for: note.at, now: now, calendar: calendar)))
+                }
+                switch note.part {
+                case .note(let id, let tag, let text, let session):
+                    rows.append(.botNote(BotNoteRow(id: id, tag: tag, text: text, sessionID: session, time: note.at)))
+                case .task(let id, let title, _):
+                    rows.append(.botTask(BotTaskRow(id: id, title: title, time: note.at)))
+                case .owner: break
+                }
+            }
+        }
         var pendingWork: [WorkEventItem] = []
         var pendingWorkTurn: TurnID?
         /// Last row index belonging to each turn, for interaction placement.
@@ -373,6 +399,12 @@ enum StoreProjection {
                 flushWork()
                 pendingWorkTurn = nil
             }
+            if !notes.isEmpty, notes[0].at < item.timestamp {
+                flushWork(); pendingWorkTurn = nil
+                addNotes(before: item.timestamp)
+            }
+            // A delivery that carried nothing to show (a Worker's progress).
+            if case .user = item.body, item.bot?.parts?.isEmpty == true { continue }
 
             let day = calendar.startOfDay(for: item.timestamp)
             if day != lastDay {
@@ -386,9 +418,35 @@ enum StoreProjection {
             switch item.body {
             case .user(let text, _, let attachmentIDs, let sent):
                 flushWork(); pendingWorkTurn = nil
-                rows.append(.user(UserRow(
-                    id: item.id, text: text, attachmentIDs: attachmentIDs, sentTranslation: sent, time: item.timestamp
-                )))
+                if let parts = item.bot?.parts {
+                    // A delivery into a bot's conversation: the owner's words
+                    // as bubbles (the item's attachments with the first), each
+                    // event as a line, each task started as a card. Its text is
+                    // only a plain-text fallback of these.
+                    var attachments = attachmentIDs
+                    for part in parts {
+                        switch part {
+                        case .owner(let id, let text):
+                            // No words and no attachments left to carry: nothing to show.
+                            if text.isEmpty, attachments.isEmpty { continue }
+                            let rowID = TranscriptItemID(rawValue: id) ?? item.id
+                            partTurns[rowID] = item.turn
+                            rows.append(.user(UserRow(id: rowID, text: text, attachmentIDs: attachments, sentTranslation: nil,
+                                                      time: item.timestamp)))
+                            attachments = []
+                        case .note(let id, let tag, let text, let session):
+                            rows.append(.botNote(BotNoteRow(id: id, tag: tag, text: text, sessionID: session, time: item.timestamp)))
+                        case .task(let id, let title, _):
+                            rows.append(.botTask(BotTaskRow(id: id, title: title, time: item.timestamp)))
+                        }
+                    }
+                } else {
+                    // A Worker's task message carries its bot, no parts.
+                    rows.append(.user(UserRow(
+                        id: item.id, text: text, attachmentIDs: attachmentIDs, sentTranslation: sent, time: item.timestamp,
+                        fromBot: item.bot.map { bot?.senders[$0.botID] ?? BotSender(name: "a bot", appearance: .fallback) }
+                    )))
+                }
             case .assistant(let text, _):
                 flushWork(); pendingWorkTurn = nil
                 let canonicalID = finalAssistantByNumber[item.turn] == item.id ? "turn:\(item.turn)" : item.id.rawValue
@@ -514,6 +572,7 @@ enum StoreProjection {
             lastRowIndexByTurn[item.turnID] = rows.count - 1
         }
         flushWork()
+        addNotes(before: nil)
 
         // Place each interaction directly after the last row of its turn. An
         // interaction carries the Agent's own turn id, which only the turn's
@@ -534,11 +593,23 @@ enum StoreProjection {
                 rows.append(.interaction(interaction))
             }
         }
-        return coalesceWorkCards(rows, items: items, isTurnActive: isTurnActive)
+        var result = coalesceWorkCards(rows, items: items, isTurnActive: isTurnActive, partTurns: partTurns)
+        if let chat = bot?.chat {
+            // Under the owner's last message: the bot is on it, or when it
+            // last picked one up.
+            if let index = result.lastIndex(where: { if case .user(let row) = $0 { row.fromBot == nil } else { false } }),
+               case .user(var row) = result[index] {
+                row.botStatus = chat.working ? .working : chat.lastSeenAt.map { .seen($0) }
+                result[index] = .user(row)
+            }
+            result += chat.pending.map { .botPending($0) }
+        }
+        return result
     }
 
-    private static func coalesceWorkCards(_ rows: [TranscriptRow], items: [TranscriptItem], isTurnActive: Bool) -> [TranscriptRow] {
-        var turnsByItem: [TranscriptItemID: Int] = [:]
+    private static func coalesceWorkCards(_ rows: [TranscriptRow], items: [TranscriptItem], isTurnActive: Bool,
+                                          partTurns: [TranscriptItemID: Int] = [:]) -> [TranscriptRow] {
+        var turnsByItem: [TranscriptItemID: Int] = partTurns
         var turnsByID: [TurnID: Int] = [:]
         var endings: [Int: (TurnOutcome, Date)] = [:]
         var failedTurns = Set<Int>()
@@ -562,7 +633,7 @@ enum StoreProjection {
             case .work(let value): value.events.first.flatMap { turnsByItem[$0.id] }
             case .interaction(let value): turnsByID[value.turnID] ?? latestTurn
             case .turnOutcome(let id, _), .severeError(let id), .notice(let id, _, _): turnsByItem[id]
-            case .timeMarker: nil
+            case .timeMarker, .botNote, .botTask, .botPending: nil
             }
         }
         var cards: [Int: WorkCard] = [:]
@@ -731,11 +802,12 @@ enum StoreProjection {
         let agentName: String
         let isTurnActive: Bool
         let day: Date
+        var bot: BotTranscriptContext? = nil
 
         /// The same input showing `items` instead (what pacing has revealed).
         func showing(_ items: [TranscriptItem]) -> TranscriptRowsInput {
             TranscriptRowsInput(items: items, interactions: interactions, translation: translation, agent: agent,
-                                agentName: agentName, isTurnActive: isTurnActive, day: day)
+                                agentName: agentName, isTurnActive: isTurnActive, day: day, bot: bot)
         }
     }
 
@@ -747,7 +819,8 @@ enum StoreProjection {
             agent: input.agent,
             agentName: input.agentName,
             now: now,
-            isTurnActive: input.isTurnActive
+            isTurnActive: input.isTurnActive,
+            bot: input.bot
         )
     }
 
@@ -763,6 +836,7 @@ enum StoreProjection {
         let session = conversation.session
         let translationPresentation = sessionTranslation(state, sessionID: sessionID)
         let isTurnActive = session.status == .running || session.status == .pending
+        let bot = botChat(state, sessionID: sessionID)
         let input = TranscriptRowsInput(
             items: conversation.items,
             interactions: state.interactions.filter { $0.sessionID == sessionID },
@@ -770,7 +844,8 @@ enum StoreProjection {
             agent: AgentLogo(pluginID: session.pluginID, agentName: session.agentName),
             agentName: session.agentName,
             isTurnActive: isTurnActive,
-            day: Calendar.current.startOfDay(for: now)
+            day: Calendar.current.startOfDay(for: now),
+            bot: botTranscriptContext(state, sessionID: sessionID, items: conversation.items, hasOlder: conversation.hasOlder)
         )
 
         let transcriptRows = rows(input)
@@ -784,14 +859,15 @@ enum StoreProjection {
             translation: translationPresentation,
             isTurnActive: isTurnActive,
             transcriptSync: conversation.transcriptSync,
-            queue: state.capabilities.state(of: .queueRead) == .supported ? session.queue : nil,
-            queueCommand: state.queueCommands[sessionID],
-            canUpdateQueue: state.capabilities.state(of: .queueUpdate) == .supported,
-            canRemoveQueue: state.capabilities.state(of: .queueRemove) == .supported,
-            canClearQueue: state.capabilities.state(of: .queueClear) == .supported,
-            canSendQueueNow: state.capabilities.state(of: .queueSendNow) == .supported
+            // A bot takes messages whatever it is doing: no queue, no steer.
+            queue: bot == nil && state.capabilities.state(of: .queueRead) == .supported ? session.queue : nil,
+            queueCommand: bot == nil ? state.queueCommands[sessionID] : nil,
+            canUpdateQueue: bot == nil && state.capabilities.state(of: .queueUpdate) == .supported,
+            canRemoveQueue: bot == nil && state.capabilities.state(of: .queueRemove) == .supported,
+            canClearQueue: bot == nil && state.capabilities.state(of: .queueClear) == .supported,
+            canSendQueueNow: bot == nil && state.capabilities.state(of: .queueSendNow) == .supported
                 && (!isTurnActive || state.capabilities.state(of: .turnSteer) == .supported),
-            pendingSend: pendingSend(state, sessionID: sessionID, rows: transcriptRows),
+            pendingSend: botPendingSend(pendingSend(state, sessionID: sessionID, rows: transcriptRows), isBot: bot != nil),
             holdsDraft: holdsDraft(state, sessionID: sessionID),
             details: ConversationDetails(
                 taskTitle: session.taskID.flatMap { id in state.openTasks.first { $0.id == id }?.title },
@@ -800,7 +876,8 @@ enum StoreProjection {
                 model: session.model,
                 contextTokensUsed: session.contextTokensUsed,
                 contextWindowTokens: session.contextWindowTokens
-            )
+            ),
+            bot: bot
         )
     }
 
@@ -820,6 +897,13 @@ enum StoreProjection {
             if lastUser?.text == draft.text { return nil }
         }
         return PendingSendRow(text: draft.text, attachmentCount: draft.attachments.count, phase: phase)
+    }
+
+    /// In a bot chat a message on its way says so ("Sending"), as its other
+    /// states (Sent, Not delivered) do.
+    static func botPendingSend(_ row: PendingSendRow?, isBot: Bool) -> PendingSendRow? {
+        guard isBot, let row, case .sending = row.phase else { return row }
+        return PendingSendRow(text: row.text, attachmentCount: row.attachmentCount, phase: .sending(showsStatus: true))
     }
 
     /// The composer holds its draft back (shown as the pending message) from

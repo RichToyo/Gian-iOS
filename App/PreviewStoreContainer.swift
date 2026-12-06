@@ -121,6 +121,8 @@ struct PreviewStoreContainer<Content: View>: View {
         case "chatCatchUp":
             _ = await store.dispatch(.selectConversation(PreviewFixtures.sessionID))
             await PreviewAgentTurn.catchUp(store)
+        case "botChat", "botActivity": _ = await store.dispatch(.openBot(PreviewBots.releaseBotID))
+        case "botWorker": _ = await store.dispatch(.openConversation(PreviewBots.fixWorkerID))
         case "newChat": _ = await store.dispatch(.openNewChat)
         case "settings": _ = await store.dispatch(.openSettings)
         default: break

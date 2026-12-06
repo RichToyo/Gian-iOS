@@ -10,6 +10,9 @@ enum ActionRejectionNotice {
         if case .renameConversation = action, code == .staleOperation || code == .uncertainOutcome {
             return "The title wasn't changed. Try again."
         }
+        if case .openBot = action, code == .notFound { return "This bot has no conversation yet." }
+        if case .openConversation = action, code == .notFound { return "That conversation isn't available on this device." }
+        if case .answerBotAsk = action, code == .emptyDraft { return "Write an answer first." }
         switch code {
         case .offlineDraftRetained, .uncertainOutcome, .emptyDraft, .staleOperation, .scopeMismatch,
              .interactionNotPending, .invalidServerAddress, .serverIdentityChanged, .pairingQRInvalid,
@@ -39,7 +42,8 @@ enum ActionRejectionNotice {
         case .send, .stop, .mutateQueue, .respondToInteraction, .addDraftAttachment, .retryAttachmentUpload,
              .downloadAttachment, .setConversationModel, .setConversationThinking, .setConversationFast,
              .setConversationApprovalMode, .setAutoTranslation, .requestReadingTranslation, .retryTranslationText,
-             .retryTranslationSend, .sendOriginal, .retryUncertainCreate, .pageOlderTranscript, .renameConversation:
+             .retryTranslationSend, .sendOriginal, .retryUncertainCreate, .pageOlderTranscript, .renameConversation,
+             .openBot, .openConversation, .answerBotAsk, .resendBotMessage:
             return true
         default:
             return false

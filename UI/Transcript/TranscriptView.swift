@@ -33,6 +33,12 @@ struct TranscriptView: View {
     /// The Agent is working on a turn: until something shows it (a working
     /// card, a card waiting on the user), a "Working…" line does.
     var isTurnActive = false
+    /// A bot chat says "Working on it…" under the owner's message instead.
+    var isBotChat = false
+    /// Opens a conversation a bot's line is about (a Worker).
+    var onOpenConversation: (SessionID) -> Void = { _ in }
+    /// "Send again" for a message the bot didn't get.
+    var onResendBotMessage: (String) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -54,15 +60,19 @@ struct TranscriptView: View {
                         )
                         .frame(maxWidth: .infinity)
                 case .user(let userRow):
-                    UserMessageView(
-                        row: userRow,
-                        attachmentPresentation: attachmentPresentation,
-                        attachmentIsImage: attachmentIsImage,
-                        attachmentData: attachmentData,
-                        autoLoadImages: autoLoadImages,
-                        onDownloadAttachment: onDownloadAttachment,
-                        onPreviewAttachment: onPreviewAttachment
-                    )
+                    if let sender = userRow.fromBot {
+                        BotTaskMessageView(row: userRow, sender: sender)
+                    } else {
+                        UserMessageView(
+                            row: userRow,
+                            attachmentPresentation: attachmentPresentation,
+                            attachmentIsImage: attachmentIsImage,
+                            attachmentData: attachmentData,
+                            autoLoadImages: autoLoadImages,
+                            onDownloadAttachment: onDownloadAttachment,
+                            onPreviewAttachment: onPreviewAttachment
+                        )
+                    }
                 case .assistant(let assistantRow):
                     AssistantMessageView(
                         row: assistantRow,
@@ -110,6 +120,13 @@ struct TranscriptView: View {
                     TurnOutcomeRow(outcome: .severeError)
                 case .notice(_, let severity, let code):
                     noticeRow(severity: severity, code: code)
+                case .botNote(let note):
+                    BotNoteView(row: note, onOpenConversation: onOpenConversation)
+                case .botTask(let task):
+                    BotTaskCardView(row: task)
+                case .botPending(let pending):
+                    BotPendingView(row: pending, actionsEnabled: pendingActionsEnabled,
+                                   onResend: { onResendBotMessage(pending.id) })
                 }
                 }
                 .transition(arrival)
@@ -152,7 +169,7 @@ struct TranscriptView: View {
     /// Something is shown working only when the turn has nothing else saying
     /// so yet: right after Send, or while a reply's text streams.
     private var showsWorking: Bool {
-        guard isTurnActive, pendingSend == nil else { return false }
+        guard isTurnActive, !isBotChat, pendingSend == nil else { return false }
         let start = rows.lastIndex { if case .user = $0 { return true }; return false }.map { $0 + 1 } ?? 0
         for row in rows[start...] {
             switch row {
@@ -213,6 +230,7 @@ extension TranscriptView: Equatable {
             && lhs.pendingSend == rhs.pendingSend
             && lhs.pendingActionsEnabled == rhs.pendingActionsEnabled
             && lhs.isTurnActive == rhs.isTurnActive
+            && lhs.isBotChat == rhs.isBotChat
     }
 }
 

@@ -95,6 +95,10 @@ enum GianAppComposition {
                     QueuedMessage(id: "preview-queued-1", text: "Fictional queued message")
                 ])
             }
+            // The Host's bots (`-previewBots`; the bot destinations imply it).
+            if arguments.contains("-previewBots") || ["bots", "botChat", "botActivity", "botWorker"].contains(previewDestination) {
+                script = script.withBots()
+            }
             if arguments.contains("-previewSlowTranslation") { script.translationDelay = 60 }
             if arguments.contains("-previewFailedTranslation") { script.translationFailure = "The translation Agent is offline." }
             return makePreviewStore(script: script)
@@ -110,6 +114,8 @@ enum GianAppComposition {
 
     /// `-previewDestination repos|chat|newChat|settings` (with `-previewReady`)
     /// opens that surface once ready, so screenshots need no UI automation.
+    /// `bots` (the list with bots), `botChat`, `botActivity` (its Activity
+    /// open) and `botWorker` (a Worker the bot started) use preview bots.
     /// `chatAgent` also replays agent turns into the chat (PreviewAgentTurn).
     static var previewDestination: String? {
         let arguments = ProcessInfo.processInfo.arguments

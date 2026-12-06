@@ -87,6 +87,11 @@ struct AdaptiveRoot: View {
     var attachmentDescriptorName: (AttachmentID) -> String = { _ in "Attachment" }
     /// Pairing another Host from the Host menu or Settings.
     var addHost = AddHostPresentation()
+    // Bots (`wire.bots_v1`).
+    var onOpenBot: (BotID) -> Void = { _ in }
+    var onOpenConversation: (SessionID) -> Void = { _ in }
+    var onAnswerBotAsk: (BotAskID, String) -> Void = { _, _ in }
+    var onResendBotMessage: (String) -> Void = { _ in }
 
     @State private var showsSearch = false
     @State private var showsAddHost = false
@@ -324,7 +329,8 @@ struct AdaptiveRoot: View {
             onAddHost: { showsAddHost = true },
             canLoad: mutationsReady,
             connectionNotice: presentation.listNotice,
-            onRetryConnection: onRetrySynchronization
+            onRetryConnection: onRetrySynchronization,
+            onOpenBot: onOpenBot
         )
     }
 
@@ -438,7 +444,10 @@ struct AdaptiveRoot: View {
                 onBrowseWorkspace: onBrowseWorkspace,
                 onReadChanges: onReadChanges,
                 onReadDiff: onReadDiff,
-                onRename: onRenameConversation
+                onRename: onRenameConversation,
+                onOpenConversation: onOpenConversation,
+                onAnswerBotAsk: onAnswerBotAsk,
+                onResendBotMessage: onResendBotMessage
             )
         } else {
             ContentUnavailableView(

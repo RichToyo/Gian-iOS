@@ -105,6 +105,7 @@ final class AppPresentation {
         let directory: DirectoryProjection
         let view: DirectoryView
         let awaitingUser: [InteractionRecord]
+        let bots: BotsProjection
     }
 
     init(store: GianClientStore) {
@@ -377,7 +378,8 @@ final class AppPresentation {
         let input = DirectoryInput(
             directory: state.directory,
             view: state.navigation.directoryView,
-            awaitingUser: state.interactions.filter { $0.phase == .pending }
+            awaitingUser: state.interactions.filter { $0.phase == .pending },
+            bots: state.bots
         )
         guard input != directoryInput else { return directory }
         directoryInput = input

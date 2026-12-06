@@ -179,6 +179,9 @@ struct DirectoryPresentation: Equatable, Sendable {
     var temporarySearchResult: ConversationRowItem? = nil
     var temporarySearchGeneration: Int = 0
     var temporaryCreatedResults: [ConversationRowItem] = []
+    /// The Host's bots, above the Tasks/Repos content (none unless the
+    /// Host's assistants are on). Their conversations are left out below.
+    var bots: [BotRowItem] = []
 }
 
 // MARK: - Transcript rows
@@ -190,6 +193,11 @@ struct UserRow: Equatable, Identifiable, Sendable {
     var sentTranslation: SentTranslation?
     /// When it was sent, shown under the bubble.
     var time: Date? = nil
+    /// A bot chat: under the owner's last message, "Working on it…" or
+    /// "Seen 14:02".
+    var botStatus: BotDeliveryStatus? = nil
+    /// A Worker's task message from the bot that started it.
+    var fromBot: BotSender? = nil
 }
 
 /// Reading-translation presentation for one assistant item, derived from the
@@ -261,6 +269,12 @@ enum TranscriptRow: Equatable, Identifiable, Sendable {
     case turnOutcome(id: TranscriptItemID, outcome: TurnOutcome)
     case severeError(id: TranscriptItemID)
     case notice(id: TranscriptItemID, severity: NoticeSeverity, code: String)
+    /// A bot chat's one-line event (a Worker's report, an approval…).
+    case botNote(BotNoteRow)
+    /// A bot chat's "Task started".
+    case botTask(BotTaskRow)
+    /// A bot chat's owner message the bot doesn't have yet.
+    case botPending(BotPendingRow)
 
     var id: String {
         switch self {
@@ -274,6 +288,9 @@ enum TranscriptRow: Equatable, Identifiable, Sendable {
         case .turnOutcome(let id, _): "outcome-\(id.rawValue)"
         case .severeError(let id): "error-\(id.rawValue)"
         case .notice(let id, _, _): "notice-\(id.rawValue)"
+        case .botNote(let row): "botnote-\(row.id)"
+        case .botTask(let row): "bottask-\(row.id)"
+        case .botPending(let row): "botpending-\(row.id)"
         }
     }
 }
@@ -574,6 +591,9 @@ struct ActiveConversationPresentation: Equatable, Sendable {
     var rowsArrive = false
     /// What the title menu tells about the conversation.
     var details: ConversationDetails = ConversationDetails()
+    /// The conversation is a bot's: an IM chat (no queue, no send
+    /// translation), its questions above the composer, its Activity.
+    var bot: BotChatPresentation? = nil
 }
 
 /// The conversation's setting at a glance (the title menu): where it runs,

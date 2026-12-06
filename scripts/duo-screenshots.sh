@@ -31,7 +31,8 @@ for appearance in Light Dark; do
   xcrun simctl launch "$dev" dev.gian.ios -previewScript fullDirectory -gian.appearance $appearance >/dev/null
   sleep 6
   shot "setup-${appearance:l}"
-  for dest in home repos chat newChat settings; do
+  # bots, botChat, botActivity and botWorker show the preview Host's bots.
+  for dest in home repos chat newChat settings bots botChat botActivity botWorker; do
     xcrun simctl terminate "$dev" dev.gian.ios >/dev/null 2>&1
     xcrun simctl launch "$dev" dev.gian.ios -previewScript fullDirectory -previewReady \
       -previewDestination $dest -gian.appearance $appearance >/dev/null

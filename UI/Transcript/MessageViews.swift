@@ -50,6 +50,9 @@ struct UserMessageView: View {
             if let time = row.time {
                 MessageTime(date: time)
             }
+            if let status = row.botStatus {
+                BotDeliveryStatusView(status: status)
+            }
             // As on the desktop: the original stays the message; what the Agent
             // received sits beneath it, labelled, in its own box.
             if let sent = row.sentTranslation, let translated = sent.presentableText {

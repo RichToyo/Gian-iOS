@@ -68,6 +68,12 @@ struct ChatScreen: View {
     var onReadChanges: (ChangeScope) async -> ChangesResponse = { _ in .unsupported }
     var onReadDiff: (ChangedFile, ChangeScope) async -> FileDiffResponse = { _, _ in .unsupported }
     var onRename: (String) -> Void = { _ in }
+    /// Opens a conversation by id (a bot's Worker), also one not listed here.
+    var onOpenConversation: (SessionID) -> Void = { _ in }
+    /// Answers one of the bot's open questions.
+    var onAnswerBotAsk: (BotAskID, String) -> Void = { _, _ in }
+    /// "Send again" for a message the bot didn't get.
+    var onResendBotMessage: (String) -> Void = { _ in }
 
     @Environment(\.globalActionsAtBottom) private var globalActionsAtBottom
     @Environment(\.titlesLeading) private var titlesLeading
@@ -77,6 +83,10 @@ struct ChatScreen: View {
     @State private var showsChanges = false
     @State private var renaming = false
     @State private var renameText = ""
+    /// The bot's Activity (a bot chat's title opens it).
+    @State private var showsActivity = false
+    /// Screenshots (`-previewDestination botActivity`) open it once.
+    @MainActor private static var openedPreviewActivity = false
 
     private struct OpenedFile: Identifiable {
         let reference: String
@@ -107,6 +117,25 @@ struct ChatScreen: View {
         .sheet(isPresented: $showsChanges) {
             ChangesSheet(read: onReadChanges, diff: onReadDiff, onClose: { showsChanges = false })
         }
+        .sheet(isPresented: $showsActivity) {
+            if let bot = conversation.bot {
+                BotActivitySheet(bot: bot, onOpenConversation: { id in
+                    showsActivity = false
+                    onOpenConversation(id)
+                }, onClose: { showsActivity = false },
+                   startsLarge: GianAppComposition.previewDestination == "botActivity")
+            }
+        }
+        .onChange(of: conversation.bot == nil) { _, isOrdinary in
+            if isOrdinary { showsActivity = false }
+        }
+        .task(id: conversation.bot?.id) {
+            if conversation.bot != nil, GianAppComposition.previewDestination == "botActivity", !Self.openedPreviewActivity {
+                Self.openedPreviewActivity = true
+                try? await Task.sleep(for: .seconds(1))
+                showsActivity = true
+            }
+        }
         .alert("Rename conversation", isPresented: $renaming) {
             TextField("Title", text: $renameText)
             Button("Cancel", role: .cancel) {}
@@ -130,12 +159,18 @@ struct ChatScreen: View {
                     transcriptSync: conversation.transcriptSync
                 )
                 HStack(spacing: 0) {
-                    ConversationTitleButton(title: conversation.title, details: conversation.details,
-                                            onRename: { renameText = conversation.title; renaming = true },
-                                            onFiles: { showsFiles = true },
-                                            onChanges: { showsChanges = true })
-                        .accessibilityIdentifier("conversation-title")
-                        .layoutPriority(1)
+                    if let bot = conversation.bot {
+                        // A bot chat: the bot, and what it is doing by task.
+                        BotTitleButton(bot: bot, onOpen: { showsActivity = true })
+                            .layoutPriority(1)
+                    } else {
+                        ConversationTitleButton(title: conversation.title, details: conversation.details,
+                                                onRename: { renameText = conversation.title; renaming = true },
+                                                onFiles: { showsFiles = true },
+                                                onChanges: { showsChanges = true })
+                            .accessibilityIdentifier("conversation-title")
+                            .layoutPriority(1)
+                    }
                     ConversationTitleStatus(status: status, onRetryConnection: onRetrySynchronization,
                                             onRetryMessages: onRetryTranscriptSync)
                         // A different conversation starts without the last one's mark.
@@ -193,6 +228,12 @@ struct ChatScreen: View {
     private var composerArea: some View {
         let composer = composer()
         return VStack(spacing: GianTheme.Metrics.paddingSmall) {
+            // A bot's open questions, answered here (no queue in a bot chat).
+            if let bot = conversation.bot, !bot.asks.isEmpty {
+                BotAsksPanel(bot: bot, enabled: mutationsReady, onAnswer: onAnswerBotAsk,
+                             onOpenConversation: onOpenConversation)
+                    .id(conversation.id)
+            }
             if showsQueue {
                 let queue = conversation.queue ?? SessionQueue(revision: "", entries: [])
                 QueueList(queue: queue, command: conversation.queueCommand,
@@ -220,7 +261,8 @@ struct ChatScreen: View {
             thumbnail: thumbnail,
             moreMenu: ComposerMoreMenu(
                 settings: settings,
-                translation: conversation.translation,
+                // A bot gets what the owner typed: no send translation.
+                translation: conversation.bot == nil ? conversation.translation : nil,
                 translationEnabled: mutationsReady,
                 onSelectModel: onSelectModel,
                 onSelectThinking: onSelectThinking,
@@ -328,7 +370,10 @@ private struct TranscriptScroller: View {
                         onRetryTranslationSend: chat.onRetryTranslationSend,
                         onTakeTextBack: chat.onCancelTranslationSend,
                         rowsArrive: conversation.rowsArrive,
-                        isTurnActive: conversation.isTurnActive
+                        isTurnActive: conversation.isTurnActive,
+                        isBotChat: conversation.bot != nil,
+                        onOpenConversation: chat.onOpenConversation,
+                        onResendBotMessage: chat.onResendBotMessage
                     )
                     // Unchanged rows aren't re-rendered while scrolling moves the top row.
                     .equatable()

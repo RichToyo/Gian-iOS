@@ -99,6 +99,8 @@ struct DirectoryGroupHeader: View {
     let title: String
     let count: Int
     @Binding var isExpanded: Bool
+    /// What the count counts, for VoiceOver.
+    var noun = "conversations"
 
     var body: some View {
         Button {
@@ -126,7 +128,7 @@ struct DirectoryGroupHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title), \(count) conversations")
+        .accessibilityLabel("\(title), \(count) \(noun)")
         .accessibilityHint(isExpanded ? "Collapse group" : "Expand group")
     }
 }

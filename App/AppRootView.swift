@@ -269,7 +269,11 @@ struct AppRootView: View {
                     onPairCode: { dispatch(.beginHostPairingWithCode($0)) },
                     onRefresh: { dispatch(.refreshHostPairing) },
                     onReset: { dispatch(.cancelHostPairing) }
-                )
+                ),
+                onOpenBot: { dispatch(.openBot($0)) },
+                onOpenConversation: { dispatch(.openConversation($0)) },
+                onAnswerBotAsk: { dispatch(.answerBotAsk($0, answer: $1)) },
+                onResendBotMessage: { dispatch(.resendBotMessage($0)) }
             )
         case .signedOut, .serverEntered, .awaitingHostPairing:
             VStack(spacing: 0) {
