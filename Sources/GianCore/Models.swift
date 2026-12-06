@@ -600,13 +600,18 @@ public struct TranscriptItem: Sendable, Equatable, Identifiable {
     public var turn: Int
     public var timestamp: Date
     public var body: TranscriptBody
+    /// A user item's bot marker (`wire.bots_v1`): a delivery into a bot's
+    /// conversation (with its parts), or a bot's task in a Worker's.
+    public var bot: TranscriptBotMarker?
 
-    public init(id: TranscriptItemID, turnID: TurnID, turn: Int, timestamp: Date, body: TranscriptBody) {
+    public init(id: TranscriptItemID, turnID: TurnID, turn: Int, timestamp: Date, body: TranscriptBody,
+                bot: TranscriptBotMarker? = nil) {
         self.id = id
         self.turnID = turnID
         self.turn = turn
         self.timestamp = timestamp
         self.body = body
+        self.bot = bot
     }
 }
 

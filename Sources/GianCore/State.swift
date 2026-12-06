@@ -345,6 +345,10 @@ public struct GianClientState: Sendable, Equatable {
     /// omit tasks without conversations (a negotiated directory lists only
     /// tasks it has rows for), and a fresh Host has none yet.
     public var openTasks: [TaskRecord] = []
+    /// The current Host's bots (`wire.bots_v1`), as last read.
+    public var bots: BotsProjection = .unknown
+    /// The open bot chat, when the conversation on screen is a bot's.
+    public var botChat: BotChatState? = nil
 
     public init(
         phase: ClientPhase,

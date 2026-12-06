@@ -97,6 +97,11 @@ public final class GianClientStore {
     /// Logo reads in flight or answered "none" per Host, plugin and variant.
     @ObservationIgnored var agentLogoSkips: Set<String> = []
     @ObservationIgnored var agentLogoUnsupportedHosts: Set<HostID> = []
+    /// `bots.list` is to be read again (a snapshot, a `bots.changed` hint).
+    @ObservationIgnored var botsRefreshPending = false
+    /// The open bot chat's `bots.read` is to be read again.
+    @ObservationIgnored var botDetailPending = false
+    @ObservationIgnored var botsReadSequence = 0
 
     /// Compatibility only. Production composition explicitly injects SQLite.
     public convenience init(
@@ -128,6 +133,10 @@ public final class GianClientStore {
         let result = await reduceAction(action)
         synchronizeServiceEpoch()
         eventCoordinator?.didDispatch(action, result: result)
+        // Without a running coordinator (previews, tests) bots are read here.
+        if eventCoordinator?.isRunning != true, botsRefreshPending || botDetailPending {
+            if case .refreshBots = action {} else { _ = await refreshBots() }
+        }
         return result
     }
 
@@ -205,6 +214,8 @@ public final class GianClientStore {
         case .search(let query): return await search(query)
         case .loadMoreDirectory(let view): return await loadDirectory(view, reset: false)
         case .refreshDirectoryView(let view):
+            // Pulling the list to refresh reads the bots again too.
+            botsRefreshPending = true
             return await manualRefreshDirectory(view)
         case .clearSearch:
             directoryRequests[.search] = nil
@@ -310,6 +321,11 @@ public final class GianClientStore {
             guard let eventCoordinator else { return reject(.capabilityUnsupported) }
             return await eventCoordinator.refreshConnection()
         case .clearAttachmentCache: return clearCache()
+        case .openBot(let id): return await openBot(id)
+        case .openConversation(let id): return await openConversation(id)
+        case .refreshBots: return await refreshBotsNow()
+        case .answerBotAsk(let id, let answer): return await answerBotAsk(id, answer: answer)
+        case .resendBotMessage(let id): return await resendBotMessage(id)
         case .removeCurrentHost:
             guard let eventCoordinator, readyScope() != nil else { return reject(.noCurrentHost) }
             let result = await eventCoordinator.revokeCurrentHost()
@@ -338,6 +354,9 @@ public final class GianClientStore {
             directoryRefreshPending = true
             schedulePersistence()
             return .applied
+        case .botsChanged(let generation, let revision):
+            guard negotiatedDirectory, generation == state.sync.cursor?.hostGeneration else { return reject(.staleOperation) }
+            return noteBotsChanged(revision: revision)
         case .sessionMetadata(let session, let interactions):
             guard negotiatedDirectory, session.hostID == scope.host, session.id == currentSessionID,
                   interactions.allSatisfy({ $0.sessionID == session.id }) else { return reject(.staleOperation) }
@@ -640,6 +659,7 @@ public final class GianClientStore {
             state.directory.temporarySearchResult = DirectoryFilter.summary(session, names: names)
         }
         showReadMarks()
+        projectBots()
         projectDirectoryStatus()
         // New chat's task picker lists open tasks in Gian's order too.
         state.openTasks = taskRecords.filter { $0.status == .open }
@@ -685,6 +705,7 @@ public final class GianClientStore {
             bundle.directoryViews = directoryViews
             bundle.tasksTimeFilter = tasksTimeFilter
             bundle.reposTimeFilter = reposTimeFilter
+            bundle.bots = state.bots.support == .unknown ? bundle.bots : state.bots
             bundle.pendingSessionAccessIDs = pendingSessionAccess.isEmpty ? nil : pendingSessionAccess.keys.sorted { $0.rawValue < $1.rawValue }
             bundle.deniedSessionAccessIDs = deniedSessionAccess.isEmpty ? nil : deniedSessionAccess.sorted { $0.rawValue < $1.rawValue }
             bundle.sessionAccessOverflow = sessionAccessOverflow ? true : nil
@@ -791,6 +812,8 @@ public final class GianClientStore {
         temporarySearchResultID = nil
         tasksTimeFilter = bundle.tasksTimeFilter ?? .last7Days
         reposTimeFilter = bundle.reposTimeFilter ?? .last7Days
+        state.bots = bundle.bots ?? .unknown
+        state.botChat = nil
         state.queueCommands = (bundle.pendingQueueCommands ?? [:]).mapValues { .uncertain($0) }
         state.directory.searchQuery = directoryViews[.search]?.query ?? ""
         state.drafts = bundle.drafts.filter { $0.hostID == host }
@@ -946,6 +969,7 @@ public final class GianClientStore {
         expectedServiceEpoch = nil
         let foreground = state.foreground
         state = .signedOut()
+        resetBots()
         state.storageError = storageError
         serviceDiagnostic = nil
         state.localConnectivity = connectivity
@@ -1021,6 +1045,7 @@ public final class GianClientStore {
         navigationEpoch += 1
         expectedServiceEpoch = nil
         state = .signedOut()
+        resetBots()
         state.localConnectivity = connectivity
         state.foreground = foreground
         state.storageError = previousStorageError
@@ -1164,6 +1189,7 @@ public final class GianClientStore {
         state.translations = [:]
         state.interactions = []
         state.sync = SyncProjection(cursor: nil, needsSnapshot: true, reason: .generationChanged)
+        resetBots()
         sessions = []
         taskRecords = []
         conversationOrder = ConversationOrder()

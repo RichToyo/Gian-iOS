@@ -58,6 +58,13 @@ final class FixtureRelaySocket: RemoteWebSocket {
     /// Answers `directory.list` with these entries once `directoryReplies` runs out.
     var defaultDirectoryEntries: [WireValue]?
     var holdSubscriptionReplies = false
+    /// Negotiates `wire.bots_v1` (a Host from before bots doesn't).
+    var botsEnabled = false
+    /// `bots.list`, `bots.read` and `bots.answer` answers (`data`), or an error code.
+    var botsListReply: WireValue?
+    var botsReadReply: WireValue?
+    var botsAnswerReply: WireValue?
+    var botsErrorCode: String?
     var heldSubscriptionCommands: [WireValue] = []
     let subscriptionHeld = RemoteMailbox(limit: 8)
 
@@ -136,6 +143,7 @@ final class FixtureRelaySocket: RemoteWebSocket {
             advertisedFeatures = try message.array("capabilities")
             let negotiated = advertisedFeatures.filter { directoryEnabled || $0 != .string(KnownWireFeature.sessionDirectoryV1.rawValue) }
                 .filter { pushEnabled || $0 != .string(KnownWireFeature.pushV1.rawValue) }
+                .filter { botsEnabled || $0 != .string(KnownWireFeature.botsV1.rawValue) }
             try push(.object(["type": .string("hello.ok"), "protocol": .string(RemoteBaseline.remoteProtocol), "host_version": .string("fixture/1"),
                 "host_generation": .string(fixture.generation), "connection_id": .string(fixture.cryptoID), "negotiated_major_version": .int(1),
                 "negotiated_minor_version": .int(helloMinor), "negotiated_capabilities": .array(negotiated), "server_time": .int(fixture.milliseconds)]))
@@ -230,6 +238,16 @@ final class FixtureRelaySocket: RemoteWebSocket {
                     "event": .object(["kind": .string("translation.updated"), "session_id": .string(fixture.sessionID), "upsert": record, "request_id": message["params"]["request_id"]])]))
             case "translation.cancel": result = .object(["ok": .bool(true)])
             case "push.configure": result = .object(["enabled": message["params"]["enabled"]])
+            case "bots.list", "bots.read", "bots.answer":
+                if let code = botsErrorCode {
+                    try push(.object(["type": .string("command.result"), "command_id": .string(id), "attempt_id": message["attempt_id"],
+                        "ok": .bool(false), "error": .object(["code": .string(code), "message": .string("fixture")])]))
+                    return
+                }
+                let reply = method == "bots.list" ? botsListReply : method == "bots.read" ? botsReadReply : botsAnswerReply
+                guard let reply else { throw RemoteClientError.unsupported }
+                result = reply
+                if method == "bots.answer" { ledger[id] = .object(["command_id": .string(id), "state": .string("succeeded"), "result": result]) }
             case "git.read":
                 if gitDenied {
                     try push(.object(["type": .string("command.result"), "command_id": .string(id), "attempt_id": message["attempt_id"], "ok": .bool(false),

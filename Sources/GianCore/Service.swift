@@ -48,6 +48,14 @@ public protocol GianClientServicing: AnyObject {
     func configurePush(scope: ClientScope, key: Data?, keyID: String?, events: PushEvents) async -> PushSetupResponse
     /// Registers (nil: removes) this device's APNs token for this Host with the Server.
     func registerPushToken(scope: ClientScope, token: Data?, environment: PushTokenEnvironment, topic: String) async -> PushSetupResponse
+    /// `bots.list` (`wire.bots_v1` with `wire.session_directory_v1`).
+    func listBots(scope: ClientScope) async -> BotListResponse
+    /// `bots.read`: one bot's chat state beside its transcript.
+    func readBot(scope: ClientScope, botID: BotID) async -> BotReadResponse
+    /// `bots.answer`: answers one of the bot's open questions (a mutation).
+    func answerBot(scope: ClientScope, request: BotAnswerRequest) async -> CommandDispatchResponse
+    /// A conversation the directory hasn't listed here (`session.subscribe`).
+    func lookUpSession(scope: ClientScope, sessionID: SessionID) async -> SessionLookupResponse
 }
 
 public struct WorkspaceEntry: Sendable, Equatable, Identifiable {
@@ -89,6 +97,12 @@ extension GianClientServicing {
     public func pushTarget(scope: ClientScope) -> PushTarget? { nil }
     public func configurePush(scope: ClientScope, key: Data?, keyID: String?, events: PushEvents) async -> PushSetupResponse { .unsupported }
     public func registerPushToken(scope: ClientScope, token: Data?, environment: PushTokenEnvironment, topic: String) async -> PushSetupResponse { .unsupported }
+    public func listBots(scope: ClientScope) async -> BotListResponse { .unsupported }
+    public func readBot(scope: ClientScope, botID: BotID) async -> BotReadResponse { .unsupported }
+    public func answerBot(scope: ClientScope, request: BotAnswerRequest) async -> CommandDispatchResponse {
+        .failed(request.commandID, message: "Bots are not supported by this Host.")
+    }
+    public func lookUpSession(scope: ClientScope, sessionID: SessionID) async -> SessionLookupResponse { .unsupported }
     public func mutateQueue(scope: ClientScope, request: QueueMutationRequest) async -> CommandDispatchResponse {
         .failed(request.commandID, message: "Queue changes are not supported by this Host.")
     }

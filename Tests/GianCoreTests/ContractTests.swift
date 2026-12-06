@@ -17,7 +17,7 @@ private func phaseKind(_ phase: SendPhase) -> String {
 @MainActor
 struct ContractTests {
     @Test func serverAddressAndEnrollmentTokenConnectWithoutAnyAccount() async throws {
-        #expect(GianCore.contractRevision == "0.1.0-contract.3")
+        #expect(GianCore.contractRevision == "0.1.0-contract.4")
         #expect(RemoteBaseline.inspectedCommit == "0c0f2f5c92bc70f78269b105e4e0b98cf99770d0")
         #expect(RemoteBaseline.serverIdentityProofType == "gian.remote.server_identity/1")
         #expect(KnownWireFeature.conversationTranslation.rawValue == "wire.conversation_translation")

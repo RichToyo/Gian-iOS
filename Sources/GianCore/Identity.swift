@@ -15,7 +15,7 @@ public enum RemoteBaseline {
 
 public enum GianCore {
     /// Bump only when a public signature changes. UI binds this revision.
-    public static let contractRevision = "0.1.0-contract.3"
+    public static let contractRevision = "0.1.0-contract.4"
 }
 
 public enum RemoteLimits {
@@ -38,6 +38,9 @@ public enum KnownWireFeature: String, Sendable, Equatable, CaseIterable {
     case sessionDirectoryV1 = "wire.session_directory_v1"
     /// Encrypted system notifications (`push.configure`; Gian after 0.6.17).
     case pushV1 = "wire.push_v1"
+    /// Bots (`bots.list`, `bots.read`, `bots.answer`, `bots.changed`; Gian
+    /// after 0.7.0). Effective only together with `sessionDirectoryV1`.
+    case botsV1 = "wire.bots_v1"
 }
 
 public enum BusinessCapability: String, Sendable, Equatable, CaseIterable {
@@ -126,6 +129,8 @@ public enum InteractionKindID {}
 public enum ActionKind {}
 public enum BannerKind {}
 public enum PairingKind {}
+public enum BotKind {}
+public enum BotAskKind {}
 
 public typealias InstallationID = ScopedID<InstallationKind>
 public typealias HostID = ScopedID<HostKind>
@@ -147,6 +152,8 @@ public typealias InteractionID = ScopedID<InteractionKindID>
 public typealias ActionID = ScopedID<ActionKind>
 public typealias BannerID = ScopedID<BannerKind>
 public typealias PairingID = ScopedID<PairingKind>
+public typealias BotID = ScopedID<BotKind>
+public typealias BotAskID = ScopedID<BotAskKind>
 
 /// What scopes this app's data on a Remote Server. Remote 1.5 needs no
 /// person's account (no GitHub sign-in): the scope is this app's own

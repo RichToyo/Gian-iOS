@@ -85,4 +85,15 @@ public enum GianClientAction: Sendable {
     case selectThinking(String?)
     case selectFast(Bool)
     case selectApprovalMode(String?)
+    /// Opens a bot's conversation (its IM chat).
+    case openBot(BotID)
+    /// Opens a conversation by id, also one the directory hasn't listed
+    /// here (a bot's Worker): the Host is asked for it first.
+    case openConversation(SessionID)
+    /// Re-reads the Host's bots (`bots.list`) and the open bot chat (`bots.read`).
+    case refreshBots
+    /// Answers one of the open bot chat's questions (`bots.answer`).
+    case answerBotAsk(BotAskID, answer: String)
+    /// Sends a message the bot didn't get again (a new `session.send`).
+    case resendBotMessage(String)
 }

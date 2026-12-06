@@ -56,6 +56,9 @@ extension LiveGianClientService: GianClientServicing {
         case "session.stop":
             _ = try data.boolean("already_idle"); _ = try data.string("session_revision")
             session = nil
+        case "bots.answer":
+            try RemoteMapping.botAnswer(data)
+            session = nil
         case "interaction.respond":
             guard try data.boolean("resolved") else { throw RemoteClientError.invalidPayload }
             _ = try data.identifier("interaction_id"); _ = try data.string("revision")

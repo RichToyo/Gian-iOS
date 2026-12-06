@@ -75,7 +75,7 @@ extension LiveGianClientService {
         guard subscribesInFlight == 0 else { return true }
         do {
             try requireCapability(.sessionRead, scope: scope)
-            return try await subscribe(scope: scope, sessionID: session, epoch: captured, fence: sessionFence(session))
+            return try await subscribe(scope: scope, sessionID: session, epoch: captured, fence: sessionFence(session)).waiting
         } catch {
             let safe = error is CancellationError ? RemoteClientError.cancelled : (error as? RemoteClientError) ?? .transport
             guard captured == epoch else { return false }

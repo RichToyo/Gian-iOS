@@ -64,6 +64,8 @@ public struct StoredHostState: Codable, Equatable, Sendable {
     public var directoryViews: [DirectoryCollection: StoredDirectoryView]?
     public var tasksTimeFilter: DirectoryTimeFilter?
     public var reposTimeFilter: DirectoryTimeFilter?
+    /// The Host's bots as last read, shown until the connection is back.
+    public var bots: BotsProjection?
     var pendingSessionAccessIDs: [SessionID]?
     var deniedSessionAccessIDs: [SessionID]?
     var sessionAccessOverflow: Bool?

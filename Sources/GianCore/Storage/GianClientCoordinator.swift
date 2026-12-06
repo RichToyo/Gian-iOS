@@ -22,6 +22,7 @@ public final class GianClientCoordinator {
     private var refreshTask: Task<GianDispatchResult, Never>?
     private var reconciliationTask: Task<Void, Never>?
     private var directoryTask: Task<Void, Never>?
+    private var botsTask: Task<Void, Never>?
     private var accessTask: Task<Void, Never>?
     private var invalidationTask: Task<Void, Never>?
     /// The next attempt after a connect that failed (the Host asleep, no
@@ -32,6 +33,7 @@ public final class GianClientCoordinator {
     private var refreshID = 0
     private var reconciliationID = 0
     private var directoryID = 0
+    private var botsID = 0
     private var accessID = 0
     var accessRevalidationSleep: (UInt64) async throws -> Void = { milliseconds in
         try await Task.sleep(nanoseconds: milliseconds * 1_000_000)
@@ -66,6 +68,7 @@ public final class GianClientCoordinator {
         refreshTask?.cancel()
         reconciliationTask?.cancel()
         directoryTask?.cancel()
+        botsTask?.cancel()
         accessTask?.cancel()
         invalidationTask?.cancel()
     }
@@ -85,6 +88,7 @@ public final class GianClientCoordinator {
                     if case .directoryChanged = envelope.event { self.queueDirectoryRefresh() }
                     if self.store.directoryRefreshPending { self.queueDirectoryRefresh() }
                 }
+                self.queueBotsRefresh()
                 self.queueRefreshIfNeeded()
                 self.queueSessionAccessRevalidation()
                 self.queuePendingInvalidation()
@@ -254,11 +258,13 @@ public final class GianClientCoordinator {
             queueDirectoryRefresh()
         case .send, .recoverUncertainOperation:
             queueDirectoryRefresh()
-        case .selectConversation, .retryTranscriptSync, .selectSearchResult, .openBanner, .selectHost, .refreshHostPairing, .beginHostPairingFromQR:
+        case .selectConversation, .retryTranscriptSync, .selectSearchResult, .openBanner, .selectHost, .refreshHostPairing,
+             .beginHostPairingFromQR, .openBot, .openConversation:
             if result.isApplied { queueReconciliation(); queueDirectoryRefresh() }
         default: break
         }
         queueSessionAccessRevalidation()
+        queueBotsRefresh()
     }
 
     func willDispatch(_ action: GianClientAction) {
@@ -273,7 +279,8 @@ public final class GianClientCoordinator {
             }
         case .selectHost(let host):
             if store.state.phase == .ready, store.state.hosts.contains(where: { $0.id == host }) { cancelConnectRetry(); cancelNetworkEffects() }
-        case .selectConversation, .retryTranscriptSync, .selectSearchResult, .openBanner, .openNewChat, .returnHome:
+        case .selectConversation, .retryTranscriptSync, .selectSearchResult, .openBanner, .openNewChat, .returnHome,
+             .openBot, .openConversation:
             reconciliationID += 1
             reconciliationTask?.cancel()
             reconciliationTask = nil
@@ -286,6 +293,8 @@ public final class GianClientCoordinator {
         accessTask?.cancel(); accessTask = nil
         directoryID += 1
         directoryTask?.cancel(); directoryTask = nil
+        botsID += 1
+        botsTask?.cancel(); botsTask = nil
         reconciliationID += 1
         reconciliationTask?.cancel()
         reconciliationTask = nil
@@ -330,6 +339,8 @@ public final class GianClientCoordinator {
         accessTask?.cancel(); accessTask = nil
         directoryID += 1
         directoryTask?.cancel(); directoryTask = nil
+        botsID += 1
+        botsTask?.cancel(); botsTask = nil
         refreshID += 1
         reconciliationID += 1
         refreshTask?.cancel(); refreshTask = nil
@@ -443,6 +454,33 @@ public final class GianClientCoordinator {
                 case .stale, .failed: retryDelay = min(retryDelay * 2, 30_000)
                 }
                 do { try await self.directoryRefreshSleep(retryDelay) } catch { return }
+            }
+        }
+    }
+
+    /// Reads the bots once the directory is ready: after every snapshot (a
+    /// lost hint is recovered there), after a `bots.changed` hint (a burst
+    /// coalesced, as the directory's hints are), and for a bot chat opened.
+    private func queueBotsRefresh() {
+        guard isRunning, !stopped, botsTask == nil, store.botsRefreshPending || store.botDetailPending,
+              store.directoryReadyForRecovery(), let scope = store.readyScope() else { return }
+        let serviceEpoch = runtime.eventEpoch
+        botsID += 1
+        let request = botsID
+        botsTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.botsID == request { self.botsTask = nil } }
+            var delay: UInt64 = 250
+            while !Task.isCancelled, self.botsID == request {
+                do { try await self.directoryRefreshSleep(delay) } catch { return }
+                guard !Task.isCancelled, self.botsID == request, self.store.readyScope() == scope,
+                      self.runtime.eventEpoch == serviceEpoch, self.store.directoryReadyForRecovery(),
+                      self.store.botsRefreshPending || self.store.botDetailPending else { return }
+                switch await self.store.refreshBots() {
+                case .complete, .stale: delay = 250
+                case .blocked: return
+                case .failed: delay = min(delay * 2, 30_000)
+                }
             }
         }
     }

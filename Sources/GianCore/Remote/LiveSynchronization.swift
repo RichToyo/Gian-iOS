@@ -74,8 +74,8 @@ extension LiveGianClientService {
             let captured = epoch
             let fence = sessionFence(sessionID)
             if subscribedSession != sessionID || cursor == nil {
-                let waiting = try await subscribe(scope: scope, sessionID: sessionID, epoch: captured, fence: fence)
-                if waiting { requestSubscriptionRefresh(scope: scope) }
+                let outcome = try await subscribe(scope: scope, sessionID: sessionID, epoch: captured, fence: fence)
+                if outcome.waiting { requestSubscriptionRefresh(scope: scope) }
             }
             var params: [String: WireValue] = ["session_id": .string(sessionID.rawValue), "turns": .int(10)]
             if let cursor { params["cursor"] = .string(cursor) }
@@ -102,12 +102,19 @@ extension LiveGianClientService {
         }
     }
 
+    struct SubscribeOutcome {
+        /// The Host says the chat waits for the user but listed no card yet.
+        var waiting: Bool
+        /// The chat's record, on a negotiated directory.
+        var session: SessionRecord?
+    }
+
     /// Moves this device's Host subscription to `sessionID` and publishes its
     /// metadata, cards and translation state, unless something about the chat
-    /// changed while the read was in flight (`fence`). Returns whether the Host
+    /// changed while the read was in flight (`fence`). Says whether the Host
     /// says the chat waits for the user but listed no card yet: it marks the
     /// chat pending just before it registers the card.
-    func subscribe(scope: ClientScope, sessionID: SessionID, epoch captured: Int, fence: Int) async throws -> Bool {
+    func subscribe(scope: ClientScope, sessionID: SessionID, epoch captured: Int, fence: Int) async throws -> SubscribeOutcome {
         subscriptionReadGeneration += 1
         let read = subscriptionReadGeneration
         subscribesInFlight += 1
@@ -122,21 +129,21 @@ extension LiveGianClientService {
         // Like the Host, which drops this device's file references for every
         // other session: older pages of this chat keep their attachments.
         fileDescriptors = fileDescriptors.filter { $0.value.sessionID == sessionID }
-        var waiting = false
+        var outcome = SubscribeOutcome(waiting: false)
         if relay?.features.contains(.sessionDirectoryV1) == true {
             let interactions = try subscribed.array("interactions").map(RemoteMapping.interaction)
             guard interactions.allSatisfy({ $0.sessionID == sessionID }),
                   Set(interactions.map(\.id)).count == interactions.count else { throw RemoteClientError.invalidPayload }
             let session = try RemoteMapping.session(subscribed["session"], host: scope.host)
             subscribedCards = Set(interactions.map(\.id))
-            waiting = session.status == .pending && interactions.isEmpty
+            outcome = SubscribeOutcome(waiting: session.status == .pending && interactions.isEmpty, session: session)
             emit(.sessionMetadata(session, interactions: interactions), scope: scope)
         }
         if !subscribed["translation"].isNull {
             try requireTranslation(scope)
             emit(.translation(sessionID: sessionID, update: .state(try RemoteMapping.translationState(subscribed["translation"]), authoritativeBaseline: true)), scope: scope)
         }
-        return waiting
+        return outcome
     }
     public func searchSessions(scope: ClientScope, query: String) async -> SearchResponse {
         // This old, non-paginated API cannot truthfully represent incomplete
@@ -240,6 +247,7 @@ extension LiveGianClientService {
             guard generation.rawValue == relay?.generation, !revision.isEmpty else { throw RemoteClientError.integrity }
             directoryMembershipGeneration += 1
             emit(.directoryChanged(generation: generation, revision: revision), scope: scope)
+        case "bots.changed": try receiveBotsChanged(message, scope: scope)
         case "snapshot.required":
             let reason: SnapshotRequiredReason = try RemoteMapping.enumeration(message, "reason")
             invalidateDirectoryRead(); emit(.snapshotRequired(reason), scope: scope); diagnostic(.resyncRequired(reason), scope: scope)

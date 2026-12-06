@@ -274,6 +274,10 @@ extension GianClientStore {
             serviceDiagnostic = nil
         }
         state.directory.authority = expanded ? .negotiatedDirectoryV1 : payload.authority
+        // Every snapshot (a connect, a resume, a resync) reads the bots again:
+        // a `bots.changed` hint lost meanwhile isn't replayed.
+        botsRefreshPending = true
+        if state.botChat != nil { botDetailPending = true }
         if state.localConnectivity == .available { state.connection = .online }
         if let index = state.hosts.firstIndex(where: { $0.id == payload.host.id }) { state.hosts[index] = payload.host }
         else { state.hosts.append(payload.host) }

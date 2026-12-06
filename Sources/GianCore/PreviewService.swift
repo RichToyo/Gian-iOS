@@ -69,6 +69,10 @@ public struct PreviewScript: Sendable, Equatable {
     public var translationFailure: String?
     /// Fails the next answer to a card with this message (then answers work).
     public var respondFailure: String?
+    /// The Host's bots (`wire.bots_v1`); nil: a Host without bots.
+    public var bots: PreviewBots?
+    /// Per-conversation transcripts; others get `transcript`.
+    public var transcripts: [SessionID: [TranscriptItem]] = [:]
 
     public init(
         account: AccountIdentity,
@@ -112,6 +116,17 @@ public struct PreviewScript: Sendable, Equatable {
         transcript: PreviewDirectory.transcript,
         searchSessions: []
     )
+
+    /// This script on a Host with bots (`PreviewBots.sample`): their
+    /// conversations and Workers join the directory.
+    public func withBots(_ bots: PreviewBots = .sample) -> PreviewScript {
+        var script = self
+        script.bots = bots
+        script.directory.sessions += bots.sessions.filter { session in !script.directory.sessions.contains { $0.id == session.id } }
+        if !script.directory.tasks.contains(where: { $0.id == bots.task.id }) { script.directory.tasks.insert(bots.task, at: 0) }
+        script.transcripts.merge(bots.transcripts) { _, new in new }
+        return script
+    }
 
     public static let fullDirectory = PreviewScript(
         account: legacyContract.account,
@@ -346,6 +361,12 @@ public final class PreviewGianClientService: GianClientServicing {
                 script.directory.sessions[index].queue = queue
                 return .succeeded(CommandSuccess(commandID: request.commandID, session: script.directory.sessions[index], deliveryID: "delivery-1"))
             }
+            if let bot = script.bots?.directory.bots.first(where: { $0.sessionID == request.sessionID }) {
+                let delivery = "preview-delivery-\(sendCount)"
+                script.bots?.details[bot.id, default: BotDetail(bot: bot)].pending.append(BotPendingMessage(
+                    id: delivery, text: request.text, createdAt: PreviewFixtures.instant, state: .sent))
+                return .succeeded(CommandSuccess(commandID: request.commandID, deliveryID: delivery))
+            }
             return .succeeded(CommandSuccess(commandID: request.commandID, deliveryID: "delivery-1"))
         case .createSucceedsSendUnknown, .lostAckStillUnknown, .lostAckNotSeen:
             return .unknownOutcome(request.commandID)
@@ -538,8 +559,45 @@ public final class PreviewGianClientService: GianClientServicing {
     }
 
     public func pageTranscript(scope: ClientScope, sessionID: SessionID, cursor: String?) async -> TranscriptPageResponse {
-        _ = (scope, sessionID, cursor)
-        return TranscriptPageResponse(items: script.transcript, cursor: nil, hasOlder: false)
+        _ = (scope, cursor)
+        return TranscriptPageResponse(items: script.transcripts[sessionID] ?? script.transcript, cursor: nil, hasOlder: false)
+    }
+
+    public func listBots(scope: ClientScope) async -> BotListResponse {
+        _ = scope
+        guard let bots = script.bots else { return .unsupported }
+        return .list(bots.directory)
+    }
+
+    public func readBot(scope: ClientScope, botID: BotID) async -> BotReadResponse {
+        _ = scope
+        guard let bots = script.bots else { return .unsupported }
+        guard bots.directory.enabled else { return .denied }
+        if let detail = bots.details[botID] { return .detail(detail) }
+        guard let bot = bots.directory.bots.first(where: { $0.id == botID }) else { return .notFound }
+        return .detail(BotDetail(bot: bot))
+    }
+
+    /// Answers the question: it leaves the bot's open questions, and the
+    /// answer reaches the bot as the owner's words.
+    public func answerBot(scope: ClientScope, request: BotAnswerRequest) async -> CommandDispatchResponse {
+        _ = scope
+        guard var detail = script.bots?.details[request.botID],
+              detail.asks.contains(where: { $0.id == request.askID }) else {
+            return .failed(request.commandID, message: "That question is no longer open.")
+        }
+        detail.asks.removeAll { $0.id == request.askID }
+        serial += 1
+        detail.pending.append(BotPendingMessage(id: "preview-answer-\(serial)", text: request.answer,
+                                                createdAt: PreviewFixtures.instant, state: .sent))
+        script.bots?.details[request.botID] = detail
+        return .succeeded(CommandSuccess(commandID: request.commandID))
+    }
+
+    public func lookUpSession(scope: ClientScope, sessionID: SessionID) async -> SessionLookupResponse {
+        _ = scope
+        guard let session = script.directory.sessions.first(where: { $0.id == sessionID }) else { return .unavailable }
+        return .session(session)
     }
 
     public func searchSessions(scope: ClientScope, query: String) async -> SearchResponse {

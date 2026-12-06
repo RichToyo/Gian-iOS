@@ -443,7 +443,11 @@ extension GianClientStore {
             } else {
                 clearSubmittedDraft(intent)
                 state.composer.send = .succeeded(intent)
-                if let session = intent.sessionID { noteCreatedActivity(session) }
+                if let session = intent.sessionID {
+                    noteCreatedActivity(session)
+                    // The Host's next read of the bot chat lists the message.
+                    if state.botChat?.sessionID == session { botDetailPending = true }
+                }
                 state.composer.notice = .none
             }
         }
@@ -799,6 +803,8 @@ extension GianClientStore {
     private func shouldTranslate(_ intent: DurableSendIntent, draft: DraftDocument) -> Bool {
         if intent.explicitOriginal || intent.translationReceiptID != nil { return false }
         guard state.capabilities.translationNegotiated, let sessionID = intent.sessionID else { return false }
+        // A bot gets what the owner typed: the Host refuses a translation receipt there.
+        if botForSession(sessionID) != nil { return false }
         let translation = state.translations[sessionID] ?? .unsupported
         return translation.supported && translation.enabled && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -955,7 +961,10 @@ extension GianClientStore {
             persist()
             return reject(.mutationsDisabled)
         }
-        if let session = sessions.first(where: { $0.id == sessionID }),
+        // A bot takes a message whatever it is doing: the Host routes it into
+        // the bot's own delivery, never the session queue.
+        let toBot = botForSession(sessionID) != nil
+        if !toBot, let session = sessions.first(where: { $0.id == sessionID }),
            session.status == .running || session.status == .pending {
             if let code = requireCapability(.queueAdd) {
                 // Nothing was sent; leave the composer editable, not in flight.
@@ -969,7 +978,7 @@ extension GianClientStore {
         intent.sendDispatched = true
         intent.stage = .send
         let busy: SendBusyPolicy?
-        if let session = sessions.first(where: { $0.id == sessionID }),
+        if !toBot, let session = sessions.first(where: { $0.id == sessionID }),
            session.status == .running || session.status == .pending {
             busy = .queue
         } else {
@@ -1015,6 +1024,7 @@ extension GianClientStore {
             state.composer.send = .succeeded(intent)
             if let session = intent.sessionID { noteCreatedActivity(session) }
             state.composer.notice = .none
+            if toBot { noteBotSend(deliveryID: success.deliveryID, text: draft.text, session: sessionID) }
         case .failed(let id, let message) where id == sendID:
             state.composer.send = .failed(intent, message: message)
         default:

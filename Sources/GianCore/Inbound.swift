@@ -27,6 +27,9 @@ public enum TranslationInbound: Sendable, Equatable {
 public enum InboundEvent: Sendable, Equatable {
     case directory(DirectorySnapshotPayload)
     case directoryChanged(generation: HostGenerationID, revision: String)
+    /// `bots.changed`: `bots.list` (and an open bot chat's `bots.read`) may
+    /// have changed. Live only; a lost hint is recovered after each snapshot.
+    case botsChanged(generation: HostGenerationID, revision: String)
     case sessionMetadata(SessionRecord, interactions: [InteractionRecord])
     case sessionUnavailable(SessionID)
     case canonical(sequence: Int, generation: HostGenerationID, body: CanonicalBody)

@@ -342,8 +342,10 @@ enum RemoteMapping {
         case "error": body = .error
         default: throw RemoteClientError.invalidPayload
         }
+        let bot: TranscriptBotMarker?
+        if case .user = body, !value["bot"].isNull { bot = try botMarker(value["bot"]) } else { bot = nil }
         return TranscriptItem(id: try value.scoped("id"), turnID: try value.scoped("turn_id"), turn: try value.integer("turn"),
-            timestamp: Date(timeIntervalSince1970: Double(try value.integer("ts")) / 1000), body: body)
+            timestamp: Date(timeIntervalSince1970: Double(try value.integer("ts")) / 1000), body: body, bot: bot)
     }
 
     static func transcriptPage(_ values: [WireValue]) throws -> [TranscriptItem] {
