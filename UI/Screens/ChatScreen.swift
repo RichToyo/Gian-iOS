@@ -256,6 +256,7 @@ struct ChatScreen: View {
             // The pending message carries its own status and choices.
             notice: held ? .none : ComposerNoticePresentation(composer.notice),
             isTurnActive: conversation.isTurnActive,
+            queuesWhileWorking: conversation.bot == nil,
             remoteReady: mutationsReady,
             stopEnabled: stopReady,
             thumbnail: thumbnail,

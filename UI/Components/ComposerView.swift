@@ -17,6 +17,8 @@ struct ComposerView: View {
     var sendPhase: SendPhasePresentation = .editable
     var notice: ComposerNoticePresentation = .none
     var isTurnActive: Bool = false
+    /// False in a bot chat: the bot takes a message whatever it is doing.
+    var queuesWhileWorking: Bool = true
     var placeholder: String = "Message"
     /// Authoritative mutation gate; send/stop/attachment actions disable
     /// until the store is ready. The draft stays editable regardless.
@@ -170,7 +172,7 @@ struct ComposerView: View {
                 .disabled(isBusy)
                 .padding(.bottom, 4)
 
-            TextField(isTurnActive && placeholder == "Message" ? "Queue a message" : placeholder,
+            TextField(isTurnActive && queuesWhileWorking && placeholder == "Message" ? "Queue a message" : placeholder,
                       text: fieldText, axis: .vertical)
                 .font(GianTheme.Typography.body)
                 .lineLimit(1...6)
@@ -228,7 +230,7 @@ struct ComposerView: View {
             .disabled(!sendEnabled)
             .keyboardShortcut(.return, modifiers: .command)
             .accessibilityLabel("Send")
-            .accessibilityHint(isTurnActive ? "Queues it until the Agent is done" : "")
+            .accessibilityHint(isTurnActive && queuesWhileWorking ? "Queues it until the Agent is done" : "")
         }
     }
 
