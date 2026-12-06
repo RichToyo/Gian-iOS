@@ -164,7 +164,6 @@ public struct PreviewBots: Sendable, Equatable {
                 deliveryID: nil, attachmentIDs: [], translation: nil), bot: TranscriptBotMarker(botID: releaseBotID, parts: nil)),
             item("worker-fix-2", turn: 1, at: now.addingTimeInterval(-28 * 60), body: .assistant(
                 text: "The test waits a fixed 2 seconds for the resumed upload. I'll wait for the upload's completion instead.", delta: false)),
-            item("worker-fix-3", turn: 1, at: now.addingTimeInterval(-27 * 60), body: .command(status: .success, exitCode: 0)),
         ]
     }
 }

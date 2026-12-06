@@ -159,4 +159,11 @@ class ControlledService: GianClientServicing {
         return await base.pageTranscript(scope: scope, sessionID: sessionID, cursor: cursor)
     }
     func searchSessions(scope: ClientScope, query: String) async -> SearchResponse { await base.searchSessions(scope: scope, query: query) }
+    /// `bots.list` answers (default: a Host without bots); reads are counted.
+    var botList: BotListResponse = .unsupported
+    var botListReads = 0
+    func listBots(scope: ClientScope) async -> BotListResponse {
+        botListReads += 1
+        return botList
+    }
 }

@@ -337,6 +337,45 @@ struct CoordinatorTests {
         await coordinator.stop()
     }
 
+    @Test func botsAreReadAfterEachSnapshotAndOnAHintOfARevisionNotReadYet() async throws {
+        let clock = ManualGianClock(instant: PreviewFixtures.instant)
+        let service = CoordinatedService(); service.useNegotiatedDirectory = true
+        let bot = BotRecord(id: PreviewFixtures.id("bot-coordinated", BotID.self), name: "Release bot")
+        service.botList = .list(BotDirectory(enabled: true, revision: "bots-1", bots: [bot]))
+        let store = GianClientStore(service: service, clock: clock, storage: InMemoryGianStorage())
+        let coordinator = try GianClientCoordinator(store: store, runtime: service, events: service.events,
+            diagnostics: service.diagnostics, loadAuthorization: { _, _ in fictionalAuthorization(clock: clock) })
+        coordinator.directoryRefreshSleep = { _ in await Task.yield() }
+        coordinator.start()
+        _ = try await signIn(store, clock: clock)
+        _ = await coordinator.refreshConnection()
+        let scope = try clientScope(store)
+        for _ in 0..<2_000 where store.state.bots.revision != "bots-1" || store.botsRefreshPending { await Task.yield() }
+        #expect(store.state.bots.visible == [bot])
+        let reads = service.botListReads
+        #expect(reads >= 1)
+        func hint(_ revision: String) {
+            service.eventSink.yield(InboundEnvelope(scope: scope, event: .botsChanged(generation: PreviewFixtures.generationID,
+                revision: revision), serviceEpoch: service.eventEpoch))
+        }
+        // The list read here is at that revision already.
+        hint("bots-1")
+        for _ in 0..<500 { await Task.yield() }
+        #expect(service.botListReads == reads)
+        // A newer one: read again (and only until the list is at it).
+        service.botList = .list(BotDirectory(enabled: false, revision: "bots-2", bots: []))
+        hint("bots-2")
+        for _ in 0..<2_000 where store.state.bots.revision != "bots-2" { await Task.yield() }
+        #expect(store.state.bots.support == .disabled)
+        #expect(store.state.bots.visible.isEmpty)
+        let after = service.botListReads
+        #expect(after > reads)
+        hint("bots-2")
+        for _ in 0..<500 { await Task.yield() }
+        #expect(service.botListReads == after)
+        await coordinator.stop()
+    }
+
     @Test func transientDirectoryFailureAndLongTraversalContinueWithoutAnotherHint() async throws {
         let clock = ManualGianClock(instant: PreviewFixtures.instant)
         let service = CoordinatedService(); service.useNegotiatedDirectory = true
