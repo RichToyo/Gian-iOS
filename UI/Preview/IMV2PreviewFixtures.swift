@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import GianCore
 
 /// Fictional offline preview fixtures and mock HTTP transport for Gian iOS v2.
@@ -14,6 +15,9 @@ enum IMV2PreviewScreen: String, Sendable {
     case dm
     case thread
     case drawer
+    case you
+    case lightbox
+    case mention
 }
 
 struct IMV2PreviewLaunchConfig: Sendable, Equatable {
@@ -70,6 +74,29 @@ enum IMV2PreviewFixtures {
     // Key message IDs
     static let releaseThreadRootID = "msg_rel_04"
 
+    /// Composer text for the `mention` preview: the trailing "@" opens the bot picker.
+    static let mentionDraft = "Can one of you look at the flaky upload test? @"
+
+    /// Live "working…" indicators: Dev Bot in its DM, and in the #release thread.
+    static func workingIndicators() -> [IMV2WorkingIndicator] {
+        [
+            IMV2WorkingIndicator(
+                conversationID: dmDevBotID,
+                actorID: devBotID,
+                phase: .working,
+                updatedAt: referenceNow.addingTimeInterval(-20)
+            ),
+            IMV2WorkingIndicator(
+                conversationID: releaseChannelID,
+                actorID: devBotID,
+                rootID: releaseThreadRootID,
+                phase: .working,
+                label: "Tagging v0.8.2",
+                updatedAt: referenceNow.addingTimeInterval(-15)
+            ),
+        ]
+    }
+
     static func credentials() -> IMV2SessionCredentials {
         let key = IMV2SigningKey()
         return IMV2SessionCredentials(
@@ -109,8 +136,8 @@ enum IMV2PreviewFixtures {
                 discoverable: true,
                 memberIDs: allIDs,
                 lastMessageAt: now.addingTimeInterval(-60),
-                unreadCount: 0,
-                lastReadSeq: 5,
+                unreadCount: 1,
+                lastReadSeq: 7,
                 createdAt: now.addingTimeInterval(-86_400 * 30),
                 updatedAt: now.addingTimeInterval(-60)
             ),
@@ -296,6 +323,9 @@ enum IMV2PreviewFixtures {
                 sender: meActor,
                 body: "Thanks. @Review can you check the staging screenshots in the morning?",
                 mentions: [reviewActor],
+                reactions: [
+                    IMV2Reaction(emoji: "👍", memberIDs: [reviewBotID], count: 1),
+                ],
                 createdAt: now.addingTimeInterval(-15 * 3600 - 32 * 60)
             ),
             IMV2Message(
@@ -307,19 +337,32 @@ enum IMV2PreviewFixtures {
                 body: "Will do, first thing.",
                 createdAt: now.addingTimeInterval(-15 * 3600 - 31 * 60)
             ),
+            // Deleted message: rendered as a tombstone.
+            IMV2Message(
+                id: "msg_rel_03b",
+                conversationID: releaseChannelID,
+                clientMsgID: "c_rel_03b",
+                seq: 4,
+                sender: opsActor,
+                body: "",
+                createdAt: now.addingTimeInterval(-15 * 3600 - 20 * 60),
+                deletedAt: now.addingTimeInterval(-15 * 3600 - 19 * 60)
+            ),
             IMV2Message(
                 id: releaseThreadRootID,
                 conversationID: releaseChannelID,
                 clientMsgID: "c_rel_04",
-                seq: 4,
+                seq: 5,
                 sender: reviewActor,
-                body: "Staging run finished. Visual diffs are clean across outer cover, inner portrait, and inner landscape.",
+                body: "Staging run finished. Screenshots from the new build:",
                 attachments: [
-                    IMV2Attachment(id: "att_rel_img1", name: "staging-duo-light.png", contentType: "image/png", size: 248_900),
-                    IMV2Attachment(id: "att_rel_img2", name: "staging-duo-dark.png", contentType: "image/png", size: 231_400),
+                    IMV2Attachment(id: "att_rel_img1", name: "staging-home.png", contentType: "image/png", size: 248_900),
+                    IMV2Attachment(id: "att_rel_img2", name: "staging-thread.png", contentType: "image/png", size: 231_400),
+                    IMV2Attachment(id: "att_rel_img3", name: "staging-dark.png", contentType: "image/png", size: 219_300),
+                    IMV2Attachment(id: "att_rel_img4", name: "staging-landscape.png", contentType: "image/png", size: 301_800),
                 ],
                 reactions: [
-                    IMV2Reaction(emoji: "👀", memberIDs: [meID, devBotID], count: 2),
+                    IMV2Reaction(emoji: "👀", memberIDs: [devBotID, mayaID], count: 2),
                     IMV2Reaction(emoji: "✅", memberIDs: [meID], count: 1),
                 ],
                 createdAt: now.addingTimeInterval(-30 * 60),
@@ -330,23 +373,24 @@ enum IMV2PreviewFixtures {
                 id: "msg_rel_05",
                 conversationID: releaseChannelID,
                 clientMsgID: "c_rel_05",
-                seq: 5,
+                seq: 6,
                 sender: devActor,
-                body: "Release notes draft is ready for review.\n\nSmoke tests pass on all targets. Tag `v0.8.2` when ready.",
+                body: "Release notes draft is ready for review.",
                 attachments: [
                     IMV2Attachment(id: "att_rel_notes", name: "release-notes-0.8.2.md", contentType: "text/markdown", size: 4_096),
                 ],
-                createdAt: now.addingTimeInterval(-22 * 60)
+                createdAt: now.addingTimeInterval(-22 * 60),
+                editedAt: now.addingTimeInterval(-21 * 60 - 30)
             ),
+            // Grouped follow-up from the same sender within five minutes.
             IMV2Message(
-                id: "msg_rel_06",
+                id: "msg_rel_05b",
                 conversationID: releaseChannelID,
-                clientMsgID: "c_rel_06",
-                seq: 6,
-                sender: scribeActor,
-                body: "@Alex can you approve the changelog wording? It ships at **11:00**.",
-                mentions: [meActor],
-                createdAt: now.addingTimeInterval(-60)
+                clientMsgID: "c_rel_05b",
+                seq: 7,
+                sender: devActor,
+                body: "Smoke tests pass on all three targets. Tag `v0.8.2` when you're happy.",
+                createdAt: now.addingTimeInterval(-21 * 60)
             ),
 
             // #release thread replies on releaseThreadRootID
@@ -354,7 +398,7 @@ enum IMV2PreviewFixtures {
                 id: "msg_rel_th_01",
                 conversationID: releaseChannelID,
                 clientMsgID: "c_rel_th_01",
-                seq: 7,
+                seq: 8,
                 sender: devActor,
                 body: "Two screenshots still showed the old empty state. Fixed in `a1f3c9e`.",
                 rootID: releaseThreadRootID,
@@ -364,22 +408,35 @@ enum IMV2PreviewFixtures {
                 id: "msg_rel_th_02",
                 conversationID: releaseChannelID,
                 clientMsgID: "c_rel_th_02",
-                seq: 8,
+                seq: 9,
                 sender: patchActor,
                 body: "Re-ran the visual diff: 0 changes left ✅",
                 rootID: releaseThreadRootID,
                 createdAt: now.addingTimeInterval(-4 * 60)
             ),
+            // Thread reply also sent to the channel (shows in both places).
             IMV2Message(
                 id: "msg_rel_th_03",
                 conversationID: releaseChannelID,
                 clientMsgID: "c_rel_th_03",
-                seq: 9,
+                seq: 10,
                 sender: meActor,
                 body: "Great. @Dev Bot tag it after the smoke test.",
                 rootID: releaseThreadRootID,
+                alsoSend: true,
                 mentions: [devActor],
                 createdAt: now.addingTimeInterval(-2 * 60)
+            ),
+
+            IMV2Message(
+                id: "msg_rel_06",
+                conversationID: releaseChannelID,
+                clientMsgID: "c_rel_06",
+                seq: 11,
+                sender: scribeActor,
+                body: "@Alex can you approve the changelog wording? It ships at **11:00**.",
+                mentions: [meActor],
+                createdAt: now.addingTimeInterval(-60)
             ),
 
             // #build messages (1 unread mention)
@@ -496,7 +553,7 @@ enum IMV2PreviewFixtures {
                 clientMsgID: "c_dm_dev_04",
                 seq: 4,
                 sender: devActor,
-                body: "Done: **PR #212 · ci: restore dependency cache**",
+                body: "Done: [PR #212 · ci: restore dependency cache](https://git.richlogic.example/app/pull/212)",
                 reactions: [
                     IMV2Reaction(emoji: "🚀", memberIDs: [meID], count: 1),
                 ],
@@ -591,7 +648,7 @@ enum IMV2PreviewFixtures {
 
     static func readCursors() -> [IMV2ReadCursor] {
         [
-            IMV2ReadCursor(conversationID: releaseChannelID, memberID: meID, seq: 5),
+            IMV2ReadCursor(conversationID: releaseChannelID, memberID: meID, seq: 7),
             IMV2ReadCursor(conversationID: buildChannelID, memberID: meID, seq: 1),
             IMV2ReadCursor(conversationID: designReviewChannelID, memberID: meID, seq: 2),
             IMV2ReadCursor(conversationID: generalChannelID, memberID: meID, seq: 2),
@@ -607,7 +664,7 @@ enum IMV2PreviewFixtures {
 
     static func threadReadCursors() -> [IMV2ThreadReadCursor] {
         [
-            IMV2ThreadReadCursor(conversationID: releaseChannelID, memberID: meID, rootID: releaseThreadRootID, seq: 7),
+            IMV2ThreadReadCursor(conversationID: releaseChannelID, memberID: meID, rootID: releaseThreadRootID, seq: 8),
         ]
     }
 
@@ -641,7 +698,7 @@ enum IMV2PreviewFixtures {
     /// Creates a preview `IMV2Store` backed by an isolated temp SQLite cache
     /// and an offline `IMV2PreviewTransport`, ready immediately with no network.
     @MainActor
-    static func makeStore(authenticated: Bool = true) async -> IMV2Store {
+    static func makeStore(authenticated: Bool = true, screen: IMV2PreviewScreen? = nil) async -> IMV2Store {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("gian-imv2-preview-\(UUID().uuidString)", isDirectory: true)
         let cache = try? IMV2SQLiteCache(databaseURL: tempDir.appendingPathComponent("preview.sqlite3"))
@@ -667,6 +724,15 @@ enum IMV2PreviewFixtures {
                 body: "Thanks both, merging after lunch",
                 updatedAt: referenceNow.addingTimeInterval(-30)
             )
+            if screen == .mention {
+                // A half-typed "@" so the mention picker is open on launch.
+                try? await cache.saveDraft(
+                    conversationID: generalChannelID,
+                    rootID: nil,
+                    body: mentionDraft,
+                    updatedAt: referenceNow.addingTimeInterval(-5)
+                )
+            }
             try? await cache.setLastEventSeq(42)
         }
 
@@ -792,6 +858,7 @@ final class IMV2PreviewTransport: IMV2HTTPTransport, @unchecked Sendable {
                     let body: String
                     let root_id: String?
                     let also_send: Bool?
+                    let mentions: [IMV2Actor]?
                 }
                 let payload = try decoder.decode(SendPayload.self, from: request.httpBody ?? Data())
                 nextSeq += 1
@@ -804,6 +871,7 @@ final class IMV2PreviewTransport: IMV2HTTPTransport, @unchecked Sendable {
                     body: payload.body,
                     rootID: payload.root_id,
                     alsoSend: payload.also_send ?? false,
+                    mentions: payload.mentions ?? [],
                     createdAt: Date()
                 )
                 messages.append(created)
@@ -871,12 +939,132 @@ final class IMV2PreviewTransport: IMV2HTTPTransport, @unchecked Sendable {
                     ?? IMV2ThreadReadCursor(conversationID: convID, memberID: IMV2PreviewFixtures.meID, rootID: rootID, seq: 0)
                 return try jsonResponse(cursor)
 
-            case ("GET", "/v2/working"):
-                return try jsonResponse([IMV2WorkingIndicator]())
+            case ("GET", _) where path.hasPrefix("/v2/conversations/") && path.hasSuffix("/working"):
+                struct WorkingList: Encodable { let items: [IMV2WorkingIndicator] }
+                let convID = path
+                    .replacingOccurrences(of: "/v2/conversations/", with: "")
+                    .replacingOccurrences(of: "/working", with: "")
+                    .removingPercentEncoding ?? ""
+                return try jsonResponse(WorkingList(items: IMV2PreviewFixtures.workingIndicators().filter { $0.conversationID == convID }))
 
             default:
                 return emptyOK()
             }
         }
+    }
+}
+
+// MARK: - Offline Attachment Art
+
+/// Draws fictional "app screenshot" images for preview attachments, and a
+/// short Markdown file for file chips, so the image grid, lightbox and share
+/// sheet all work offline.
+struct IMV2PreviewAttachmentLoader: IMV2AttachmentLoading {
+    func data(for attachment: IMV2Attachment, conversationID: String) async throws -> Data {
+        if IMV2AttachmentKind.isImage(attachment) {
+            return IMV2PreviewArt.png(variant: IMV2PreviewArt.variant(for: attachment.id))
+        }
+        return Data(IMV2PreviewArt.text(for: attachment).utf8)
+    }
+}
+
+enum IMV2PreviewArt {
+    static func variant(for id: String) -> Int {
+        if let last = id.last, let digit = last.wholeNumberValue { return max(0, digit - 1) % 4 }
+        return id.utf8.reduce(0) { ($0 &+ Int($1)) % 4 }
+    }
+
+    static func text(for attachment: IMV2Attachment) -> String {
+        """
+        # Release notes 0.8.2
+
+        - Threads open beside the conversation on the inner display.
+        - Faster dependency cache restore in CI.
+        - Fixed the empty state shown before the first message.
+
+        (Fictional preview file: \(attachment.name))
+        """
+    }
+
+    static func png(variant: Int) -> Data {
+        let size = CGSize(width: 800, height: 600)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let cg = context.cgContext
+            func fill(_ hex: UInt32, _ rect: CGRect, radius: CGFloat = 0) {
+                color(hex).setFill()
+                UIBezierPath(roundedRect: rect, cornerRadius: radius).fill()
+            }
+            func polyline(_ hex: UInt32, _ points: [CGPoint], width: CGFloat) {
+                color(hex).setStroke()
+                let path = UIBezierPath()
+                path.move(to: points[0])
+                points.dropFirst().forEach { path.addLine(to: $0) }
+                path.lineWidth = width
+                path.lineJoinStyle = .round
+                path.lineCapStyle = .round
+                path.stroke()
+            }
+
+            switch variant {
+            case 0:
+                fill(0xF6F2EC, CGRect(origin: .zero, size: size))
+                fill(0x289F9F, CGRect(x: 0, y: 0, width: 800, height: 92))
+                fill(0xFFFFFF, CGRect(x: 40, y: 132, width: 330, height: 200), radius: 28)
+                fill(0x78726C, CGRect(x: 80, y: 172, width: 150, height: 22), radius: 11)
+                fill(0x3BB37A, CGRect(x: 80, y: 222, width: 220, height: 64), radius: 18)
+                fill(0xFFFFFF, CGRect(x: 410, y: 132, width: 350, height: 200), radius: 28)
+                polyline(0xCC6349, [CGPoint(x: 450, y: 292), CGPoint(x: 530, y: 222), CGPoint(x: 590, y: 252), CGPoint(x: 660, y: 172), CGPoint(x: 730, y: 192)], width: 14)
+                fill(0xFFFFFF, CGRect(x: 40, y: 372, width: 720, height: 190), radius: 28)
+                fill(0x78726C, CGRect(x: 80, y: 418, width: 460, height: 24), radius: 12)
+                fill(0xB0AAA4, CGRect(x: 80, y: 478, width: 600, height: 22), radius: 11)
+            case 1:
+                fill(0xA99DA8, CGRect(origin: .zero, size: size))
+                fill(0xBEB9BC, CGRect(x: 290, y: 40, width: 220, height: 600), radius: 40)
+                fill(0x8A6390, CGRect(x: 320, y: 100, width: 160, height: 80), radius: 16)
+                fill(0x6E6A6C, CGRect(x: 320, y: 214, width: 160, height: 18), radius: 9)
+                fill(0x6E6A6C, CGRect(x: 320, y: 250, width: 120, height: 18), radius: 9)
+                fill(0x8B3527, CGRect(x: 320, y: 300, width: 160, height: 46), radius: 23)
+            case 2:
+                fill(0x15171B, CGRect(origin: .zero, size: size))
+                fill(0x621E16, CGRect(x: 0, y: 0, width: 800, height: 120))
+                fill(0x242528, CGRect(x: 40, y: 160, width: 720, height: 120), radius: 26)
+                fill(0xEE8266, CGRect(x: 76, y: 192, width: 56, height: 56), radius: 14)
+                fill(0x97989B, CGRect(x: 156, y: 196, width: 260, height: 20), radius: 10)
+                fill(0x5C5E63, CGRect(x: 156, y: 232, width: 420, height: 16), radius: 8)
+                fill(0x242528, CGRect(x: 40, y: 310, width: 720, height: 120), radius: 26)
+                fill(0x35C177, CGRect(x: 76, y: 342, width: 56, height: 56), radius: 14)
+                fill(0x97989B, CGRect(x: 156, y: 346, width: 200, height: 20), radius: 10)
+                fill(0x5C5E63, CGRect(x: 156, y: 382, width: 360, height: 16), radius: 8)
+                fill(0x2C2D31, CGRect(x: 40, y: 470, width: 720, height: 84), radius: 42)
+            default:
+                fill(0xFEFDFB, CGRect(origin: .zero, size: size))
+                fill(0xF2B8A1, CGRect(x: 0, y: 0, width: 260, height: 600))
+                for row in 0..<6 {
+                    fill(row == 1 ? 0xB8492E : 0xFFFFFF, CGRect(x: 24, y: 60 + CGFloat(row) * 72, width: 212, height: 48), radius: 14)
+                }
+                fill(0x627ACE, CGRect(x: 300, y: 60, width: 56, height: 56), radius: 14)
+                fill(0x1C1410, CGRect(x: 376, y: 66, width: 200, height: 20), radius: 10)
+                fill(0x78726C, CGRect(x: 376, y: 100, width: 360, height: 16), radius: 8)
+                fill(0xF7F4F0, CGRect(x: 376, y: 140, width: 380, height: 180), radius: 20)
+                polyline(0x3B834E, [CGPoint(x: 400, y: 290), CGPoint(x: 480, y: 240), CGPoint(x: 560, y: 266), CGPoint(x: 640, y: 190), CGPoint(x: 730, y: 210)], width: 12)
+                fill(0xFFFFFF, CGRect(x: 300, y: 500, width: 460, height: 64), radius: 32)
+                cg.setStrokeColor(color(0x1C1410).withAlphaComponent(0.2).cgColor)
+                cg.setLineWidth(2)
+                cg.addPath(UIBezierPath(roundedRect: CGRect(x: 300, y: 500, width: 460, height: 64), cornerRadius: 32).cgPath)
+                cg.strokePath()
+            }
+        }
+        return image.pngData() ?? Data()
+    }
+
+    private static func color(_ hex: UInt32) -> UIColor {
+        UIColor(
+            red: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: 1
+        )
     }
 }

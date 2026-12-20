@@ -1,11 +1,98 @@
 import SwiftUI
 import GianCore
 
-/// Slack-style channel or DM conversation screen bound directly to `IMV2Store`.
-/// - Reuses `MarkdownView` from `UI/Transcript/`
-/// - Anchors scroll position by message ID in `IMV2NavigationModel` (fold/unfold continuity)
-/// - Binds composer text directly to `IMV2Store.drafts` (fold/unfold continuity)
-/// - Pure IM: zero colored Host badges or admin controls.
+// MARK: - Shared Row Wiring
+
+/// Builds a row's actions for the conversation and thread screens, so both
+/// react, save, edit, delete, retry and open images the same way.
+@MainActor
+struct IMV2RowActionsFactory {
+    let store: IMV2Store
+    let nav: IMV2NavigationModel
+    let layoutMode: IMV2ShellMode
+    /// The thread the row is shown in (`nil` in the channel/DM stream).
+    let threadRootID: String?
+    var onAddReaction: (IMV2Message) -> Void
+    var onDelete: (IMV2Message) -> Void
+
+    func actions(for message: IMV2Message, opensThread: Bool) -> IMV2MessageActions {
+        let store = store
+        let nav = nav
+        let isMine = message.sender.id == store.currentMemberID
+        let canChange = isMine && !message.isDeleted && message.deliveryState == .sent
+        let editRoot = threadRootID
+        return IMV2MessageActions(
+            onTapSender: { nav.openMemberProfile($0, in: layoutMode) },
+            onOpenThread: opensThread ? { nav.openThread(conversationID: message.conversationID, rootID: message.id) } : nil,
+            onToggleReaction: { emoji in
+                Task { try? await store.toggleReaction(conversationID: message.conversationID, messageID: message.id, emoji: emoji) }
+            },
+            onAddReaction: { onAddReaction(message) },
+            onToggleSave: {
+                let saved = store.savedItems.contains { $0.messageID == message.id && !$0.done }
+                Task { try? await store.setLater(conversationID: message.conversationID, messageID: message.id, saved: !saved) }
+            },
+            onEdit: canChange ? {
+                nav.editing = IMV2EditingState(
+                    conversationID: message.conversationID,
+                    rootID: editRoot,
+                    messageID: message.id,
+                    text: message.body
+                )
+            } : nil,
+            onDelete: canChange ? { onDelete(message) } : nil,
+            onOpenImage: { index in
+                nav.lightbox = IMV2LightboxState(conversationID: message.conversationID, messageID: message.id, index: index)
+            },
+            onRetry: message.deliveryState == .failed ? {
+                Task {
+                    _ = try? await store.sendMessage(
+                        conversationID: message.conversationID,
+                        body: message.body,
+                        rootID: message.rootID,
+                        alsoSend: message.alsoSend,
+                        mentions: message.mentions,
+                        attachments: message.attachments,
+                        clientMsgID: message.clientMsgID
+                    )
+                }
+            } : nil
+        )
+    }
+}
+
+/// Debounces read-cursor writes while rows scroll into view.
+@MainActor
+final class IMV2ReadMarker {
+    private var seenSeq: Int64 = 0
+    private var task: Task<Void, Never>?
+
+    func reset() {
+        seenSeq = 0
+        task?.cancel()
+        task = nil
+    }
+
+    func noteSeen(_ seq: Int64, currentCursor: @escaping @MainActor () -> Int64, mark: @escaping @MainActor (Int64) async -> Void) {
+        guard seq > seenSeq else { return }
+        seenSeq = seq
+        task?.cancel()
+        task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let self else { return }
+            if let target = IMV2ReadSync.seqToMark(seenSeq: self.seenSeq, currentCursor: currentCursor()) {
+                await mark(target)
+            }
+        }
+    }
+}
+
+// MARK: - Channel / DM Conversation
+
+/// Slack-style channel or DM bound to `IMV2Store`: grouped stream with day
+/// headers and the "New" line, tombstones, image grids, file chips,
+/// reactions, thread bars, the bot "working…" line and the composer.
+/// Rows marked as seen move the read cursor (`POST /v2/read`).
 struct IMV2ConversationView: View {
     let store: IMV2Store
     @Bindable var nav: IMV2NavigationModel
@@ -13,23 +100,24 @@ struct IMV2ConversationView: View {
     let layoutMode: IMV2ShellMode
 
     @Environment(\.gianAccent) private var accent
-    @FocusState private var composerFocused: Bool
+    @Environment(\.imv2ReferenceDate) private var referenceDate
 
     @State private var scrollID: String?
-    @State private var isSending = false
+    @State private var openedReadCursor: Int64?
+    @State private var readMarker = IMV2ReadMarker()
+    @State private var reactionTarget: IMV2Message?
+    @State private var deleteTarget: IMV2Message?
+    @State private var highlightedID: String?
 
-    private var conversation: IMV2Conversation? {
-        store.conversationsByID[conversationID]
-    }
+    private static let bottomID = "conversation.bottom"
 
-    private var messages: [IMV2Message] {
-        (store.messagesByConversation[conversationID] ?? []).filter { !$0.isDeleted }
-    }
+    private var conversation: IMV2Conversation? { store.conversationsByID[conversationID] }
+    private var messages: [IMV2Message] { store.messagesByConversation[conversationID] ?? [] }
+    private var now: Date { referenceDate ?? Date() }
 
     private var peerMember: IMV2Member? {
         guard let conv = conversation, conv.kind == .dm else { return nil }
-        let meID = store.currentMemberID ?? ""
-        return conv.peerMemberID(excluding: meID).flatMap { store.membersByID[$0] }
+        return conv.peerMemberID(excluding: store.currentMemberID ?? "").flatMap { store.membersByID[$0] }
     }
 
     private var titleText: String {
@@ -47,83 +135,82 @@ struct IMV2ConversationView: View {
         return peerMember?.online == true ? "Active" : "Away"
     }
 
-    private var draftBinding: Binding<String> {
-        Binding(
-            get: { store.draftText(conversationID: conversationID, rootID: nil) },
-            set: { newValue in
-                Task { await store.setDraft(conversationID: conversationID, rootID: nil, body: newValue) }
-            }
-        )
+    private var workingIndicators: [IMV2WorkingIndicator] {
+        IMV2WorkingLogic.indicators(store.workingByConversation[conversationID] ?? [], rootID: nil, now: now)
     }
 
-    private var scrollSurface: IMV2ScrollSurface {
-        .conversation(conversationID)
+    private var rowFactory: IMV2RowActionsFactory {
+        IMV2RowActionsFactory(
+            store: store,
+            nav: nav,
+            layoutMode: layoutMode,
+            threadRootID: nil,
+            onAddReaction: { reactionTarget = $0 },
+            onDelete: { deleteTarget = $0 }
+        )
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if messages.isEmpty {
-                        emptyConversationBanner
-                    } else {
-                        messageStream
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if messages.isEmpty {
+                            emptyConversationBanner
+                        } else {
+                            if messages.count < 6 { channelIntro }
+                            stream
+                        }
+                        Color.clear.frame(height: 1).id(Self.bottomID)
+                    }
+                    .frame(maxWidth: IMV2Space.readableMeasure, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, IMV2Space.md)
+                    .padding(.bottom, IMV2Space.md)
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollPosition(id: $scrollID, anchor: .top)
+                .scrollDismissesKeyboard(.immediately)
+                .accessibilityIdentifier("conversation.stream")
+                .onChange(of: scrollID) { _, newID in
+                    if let newID, newID != Self.bottomID {
+                        nav.setScrollAnchor(newID, for: .conversation(conversationID))
                     }
                 }
-                .frame(maxWidth: IMV2Space.readableMeasure, alignment: .leading)
-                .frame(maxWidth: .infinity)
-                .padding(.top, IMV2Space.md)
-                .padding(.bottom, IMV2Space.margin)
-            }
-            .defaultScrollAnchor(.bottom)
-            .scrollPosition(id: $scrollID, anchor: .top)
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: scrollID) { _, newID in
-                if let newID {
-                    nav.setScrollAnchor(newID, for: scrollSurface)
+                .onChange(of: messages.last?.id) { old, _ in
+                    // Your own new message: jump to it (clear the pinned row first).
+                    guard old != nil, let last = messages.last, last.sender.id == store.currentMemberID else { return }
+                    scrollID = nil
+                    withAnimation(.snappy) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                 }
-            }
-            .onAppear {
-                if let saved = nav.scrollAnchor(for: scrollSurface) {
-                    scrollID = saved
-                }
-                if nav.focusTarget == .composer(conversationID: conversationID, rootID: nil) {
-                    composerFocused = true
-                }
-            }
-            .onChange(of: conversationID) { _, _ in
-                scrollID = nav.scrollAnchor(for: scrollSurface)
             }
 
-            IMV2ComposerBar(
-                text: draftBinding,
-                placeholder: conversation?.kind == .channel ? "Message #\(titleText)" : "Message \(titleText)",
-                isSending: isSending,
-                isFocused: $composerFocused,
-                onSend: sendCurrentDraft
+            IMV2WorkingIndicatorBar(store: store, indicators: workingIndicators)
+                .frame(maxWidth: IMV2Space.readableMeasure, alignment: .leading)
+                .frame(maxWidth: .infinity)
+
+            IMV2ChatComposer(
+                store: store,
+                nav: nav,
+                conversationID: conversationID,
+                rootID: nil,
+                placeholder: conversation?.kind == .channel ? "Message #\(titleText)" : "Message \(titleText)"
             )
             .frame(maxWidth: IMV2Space.readableMeasure)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, IMV2Space.margin)
-            .padding(.vertical, IMV2Space.md)
-            .onChange(of: composerFocused) { _, focused in
-                let target = IMV2FocusTarget.composer(conversationID: conversationID, rootID: nil)
-                if focused {
-                    nav.focusTarget = target
-                } else if nav.focusTarget == target {
-                    nav.focusTarget = nil
-                }
-            }
+            .padding(.top, IMV2Space.md)
+            .padding(.bottom, IMV2Space.md)
         }
+        .animation(.easeOut(duration: 0.2), value: workingIndicators.map(\.id))
         .background(IMV2Color.background)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ScreenTitleItem(leading: true) {
                 titlePill
             }
-
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
+                Menu("More", systemImage: "ellipsis") {
                     if let peer = peerMember {
                         Button("View Profile", systemImage: "person.crop.circle") {
                             nav.openMemberProfile(peer.id, in: layoutMode)
@@ -132,15 +219,47 @@ struct IMV2ConversationView: View {
                     Button("Mark as Read", systemImage: "checkmark.circle") {
                         Task { await markConversationRead() }
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
+                    Button("Copy Link", systemImage: "link") {
+                        UIPasteboard.general.string = "gian://im/c/\(conversationID)"
+                    }
                 }
                 .accessibilityLabel("Conversation options")
             }
         }
+        .task(id: conversationID) {
+            readMarker.reset()
+            openedReadCursor = store.readCursorByConversation[conversationID] ?? conversation?.lastReadSeq ?? 0
+            if let saved = nav.scrollAnchor(for: .conversation(conversationID)) {
+                scrollID = saved
+            }
+            if let target = nav.highlightedMessageID, messages.contains(where: { $0.id == target }) {
+                highlightedID = target
+                nav.highlightedMessageID = nil
+                try? await Task.sleep(for: .seconds(2))
+                withAnimation(.easeOut(duration: 0.6)) { highlightedID = nil }
+            }
+        }
+        .sheet(item: $reactionTarget) { message in
+            IMV2EmojiPicker(title: "Add Reaction") { emoji in
+                Task { try? await store.toggleReaction(conversationID: message.conversationID, messageID: message.id, emoji: emoji) }
+            }
+        }
+        .confirmationDialog(
+            "Delete this message?",
+            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+            titleVisibility: .visible,
+            presenting: deleteTarget
+        ) { message in
+            Button("Delete Message", role: .destructive) {
+                Task { try? await store.deleteMessage(conversationID: message.conversationID, messageID: message.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Everyone in the conversation will see that it was deleted.")
+        }
     }
 
-    // MARK: - Title Pill
+    // MARK: Title
 
     private var titlePill: some View {
         HStack(spacing: IMV2Space.md) {
@@ -149,12 +268,7 @@ struct IMV2ConversationView: View {
                     .font(.subheadline.bold())
                     .foregroundStyle(IMV2Color.label2)
             } else {
-                IMV2MemberAvatar(
-                    member: peerMember,
-                    fallbackName: titleText,
-                    size: 26,
-                    showsPresence: false
-                )
+                IMV2MemberAvatar(member: peerMember, fallbackName: titleText, size: 26, showsPresence: false)
             }
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 5) {
@@ -182,85 +296,66 @@ struct IMV2ConversationView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
         .gianGlassSurface(in: Capsule())
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("conversation.title")
     }
 
-    // MARK: - Message Stream
+    // MARK: Stream
 
     @ViewBuilder
-    private var messageStream: some View {
-        let readCursor = store.readCursorByConversation[conversationID] ?? 0
-        let firstUnreadID = messages.first(where: { $0.seq > readCursor && $0.sender.id != store.currentMemberID })?.id
+    private var stream: some View {
+        let items = IMV2StreamBuilder.items(
+            for: messages,
+            readCursor: openedReadCursor,
+            currentMemberID: store.currentMemberID
+        )
+        let factory = rowFactory
+        let allWorking = store.workingByConversation[conversationID] ?? []
+        let names = store.membersByID.mapValues(\.displayName)
 
-        ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
-            let prev = index > 0 ? messages[index - 1] : nil
-            let showDayHeader = prev == nil || !Calendar.current.isDate(prev!.createdAt, inSameDayAs: message.createdAt)
-            let isGrouped = !showDayHeader
-                && prev?.sender.id == message.sender.id
-                && message.createdAt.timeIntervalSince(prev!.createdAt) < 300
-                && firstUnreadID != message.id
-
+        ForEach(items) { item in
+            let message = item.message
             VStack(alignment: .leading, spacing: 0) {
-                if showDayHeader {
-                    dayDivider(for: message.createdAt)
+                if item.showsDayHeader {
+                    IMV2DayDivider(label: IMV2StreamBuilder.dayLabel(for: message.createdAt, now: now))
                 }
-                if firstUnreadID == message.id {
-                    newUnreadDivider
+                if item.isFirstUnread {
+                    IMV2NewMessagesDivider()
                 }
                 IMV2MessageRow(
                     store: store,
                     message: message,
-                    isGrouped: isGrouped,
-                    onTapSender: { memberID in
-                        nav.openMemberProfile(memberID, in: layoutMode)
-                    },
-                    onOpenThread: {
-                        nav.openThread(conversationID: conversationID, rootID: message.id)
-                    },
-                    onToggleReaction: { emoji in
-                        Task { try? await store.toggleReaction(conversationID: conversationID, messageID: message.id, emoji: emoji) }
-                    },
-                    onToggleSave: {
-                        let currentlySaved = store.savedItems.contains(where: { $0.messageID == message.id })
-                        Task { try? await store.setLater(conversationID: conversationID, messageID: message.id, saved: !currentlySaved) }
-                    }
+                    isGrouped: item.isGrouped,
+                    threadSummary: message.isThreadReply ? nil : IMV2ThreadSummary.make(
+                        root: message,
+                        replies: store.threadMessagesByRoot[message.id] ?? [],
+                        unreadCount: store.threadUnreadCountByRoot[message.id] ?? 0
+                    ),
+                    threadWorkingLabel: IMV2WorkingLogic.label(
+                        for: IMV2WorkingLogic.indicators(allWorking, rootID: message.id, now: now),
+                        names: names
+                    ),
+                    isSaved: store.savedItems.contains { $0.messageID == message.id && !$0.done },
+                    showsAlsoSentContext: true,
+                    isHighlighted: highlightedID == message.id,
+                    actions: factory.actions(for: message, opensThread: !message.isThreadReply && !message.isDeleted)
                 )
             }
             .id(message.id)
+            .onAppear { noteSeen(message) }
         }
     }
 
-    private func dayDivider(for date: Date) -> some View {
-        let label: String = {
-            let cal = Calendar.current
-            if cal.isDateInToday(date) { return "Today" }
-            if cal.isDateInYesterday(date) { return "Yesterday" }
-            return date.formatted(.dateTime.weekday(.wide).month().day())
-        }()
-
-        return HStack(spacing: IMV2Space.gap) {
-            Text(label)
-                .font(.subheadline.bold())
+    private var channelIntro: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(conversation?.kind == .channel ? "#\(titleText)" : titleText)
+                .font(.title3.bold())
                 .foregroundStyle(IMV2Color.label)
-            Rectangle()
-                .fill(IMV2Color.hairline)
-                .frame(height: 0.5)
-        }
-        .padding(.horizontal, IMV2Space.margin)
-        .padding(.top, IMV2Space.margin)
-        .padding(.bottom, IMV2Space.md)
-    }
-
-    private var newUnreadDivider: some View {
-        HStack(spacing: IMV2Space.md) {
-            Rectangle()
-                .fill(IMV2Color.badge)
-                .frame(height: 1)
-            Text("New")
-                .font(.caption2.bold())
-                .foregroundStyle(IMV2Color.onBadge)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(IMV2Color.badge, in: Capsule())
+            if let topic = conversation?.topic, !topic.isEmpty {
+                Text(topic)
+                    .font(.subheadline)
+                    .foregroundStyle(IMV2Color.label2)
+            }
         }
         .padding(.horizontal, IMV2Space.margin)
         .padding(.vertical, IMV2Space.md)
@@ -272,10 +367,7 @@ struct IMV2ConversationView: View {
                 .font(.title2.bold())
                 .foregroundStyle(IMV2Color.accentText(for: accent))
                 .frame(width: 48, height: 48)
-                .background(
-                    IMV2Color.accentSoft(for: accent),
-                    in: RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous)
-                )
+                .background(IMV2Color.accentSoft(for: accent), in: RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous))
 
             Text(conversation?.kind == .channel ? "This is the very beginning of #\(titleText)" : "Start chatting with \(titleText)")
                 .font(.title3.bold())
@@ -295,28 +387,74 @@ struct IMV2ConversationView: View {
         .padding(.top, IMV2Space.emptyRhythm)
     }
 
-    // MARK: - Actions
+    // MARK: Read Cursor
 
-    private func sendCurrentDraft() {
-        let body = store.draftText(conversationID: conversationID, rootID: nil)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, !isSending else { return }
-        isSending = true
-        Task {
-            defer { isSending = false }
-            _ = try? await store.sendMessage(conversationID: conversationID, body: body)
-        }
+    private func noteSeen(_ message: IMV2Message) {
+        guard message.deliveryState == .sent, message.seq > 0 else { return }
+        let store = store
+        let conversationID = conversationID
+        readMarker.noteSeen(
+            message.seq,
+            currentCursor: { store.readCursorByConversation[conversationID] ?? 0 },
+            mark: { seq in try? await store.markRead(conversationID: conversationID, seq: seq) }
+        )
     }
 
     private func markConversationRead() async {
-        if let maxSeq = messages.map(\.seq).max(), maxSeq > 0 {
-            try? await store.markRead(conversationID: conversationID, seq: maxSeq)
+        if let latest = IMV2ReadSync.latestSeq(in: messages) {
+            try? await store.markRead(conversationID: conversationID, seq: latest)
         }
     }
 }
 
-// MARK: - Thread View (Docked Inspector or Pushed Detail)
+// MARK: - Dividers
 
+struct IMV2DayDivider: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: IMV2Space.gap) {
+            Rectangle().fill(IMV2Color.hairline).frame(height: 0.5)
+            Text(label)
+                .font(.footnote.bold())
+                .foregroundStyle(IMV2Color.label2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .overlay(Capsule().stroke(IMV2Color.hairline, lineWidth: 0.5))
+            Rectangle().fill(IMV2Color.hairline).frame(height: 0.5)
+        }
+        .padding(.horizontal, IMV2Space.margin)
+        .padding(.top, IMV2Space.gap)
+        .padding(.bottom, IMV2Space.sm)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct IMV2NewMessagesDivider: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle().fill(IMV2Color.badge).frame(height: 1)
+            Text("New")
+                .font(.caption.bold())
+                .foregroundStyle(IMV2Color.onBadge)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(IMV2Color.badge, in: Capsule())
+        }
+        .padding(.leading, 0)
+        .padding(.trailing, IMV2Space.margin)
+        .padding(.vertical, IMV2Space.sm)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("New messages")
+        .accessibilityIdentifier("conversation.newDivider")
+    }
+}
+
+// MARK: - Thread View (Docked Pane or Pushed Screen)
+
+/// A thread: the parent message with its full date, "N replies", the replies,
+/// the bot "working…" line, "Also send to #channel" and the reply composer.
+/// Seen replies move the thread read cursor (`POST /v2/threads/read`).
 struct IMV2ThreadView: View {
     let store: IMV2Store
     @Bindable var nav: IMV2NavigationModel
@@ -324,154 +462,221 @@ struct IMV2ThreadView: View {
     let rootID: String
     let isDockedInspector: Bool
 
-    @Environment(\.gianAccent) private var accent
-    @FocusState private var composerFocused: Bool
-    @State private var scrollID: String?
-    @State private var alsoSendToChannel = false
-    @State private var isSending = false
+    @Environment(\.imv2ReferenceDate) private var referenceDate
 
-    private var conversation: IMV2Conversation? {
-        store.conversationsByID[conversationID]
-    }
+    @State private var scrollID: String?
+    @State private var openedReadCursor: Int64?
+    @State private var readMarker = IMV2ReadMarker()
+    @State private var reactionTarget: IMV2Message?
+    @State private var deleteTarget: IMV2Message?
+
+    private static let bottomID = "thread.bottom"
+
+    private var conversation: IMV2Conversation? { store.conversationsByID[conversationID] }
+    private var now: Date { referenceDate ?? Date() }
 
     private var parentMessage: IMV2Message? {
         store.messagesByConversation[conversationID]?.first(where: { $0.id == rootID })
     }
 
     private var replies: [IMV2Message] {
-        (store.threadMessagesByRoot[rootID] ?? []).filter { !$0.isDeleted }
+        store.threadMessagesByRoot[rootID] ?? []
     }
 
-    private var draftBinding: Binding<String> {
-        Binding(
-            get: { store.draftText(conversationID: conversationID, rootID: rootID) },
-            set: { newValue in
-                Task { await store.setDraft(conversationID: conversationID, rootID: rootID, body: newValue) }
-            }
-        )
+    private var replyCount: Int {
+        max(parentMessage?.replyCount ?? 0, replies.filter { !$0.isDeleted }.count)
     }
 
-    private var scrollSurface: IMV2ScrollSurface {
-        .thread(conversationID: conversationID, rootID: rootID)
-    }
-
-    private var channelLabel: String {
+    private var placeLabel: String {
         guard let conv = conversation else { return "conversation" }
-        return conv.kind == .channel ? "#\(conv.name)" : "conversation"
+        if conv.kind == .channel { return "#\(conv.name)" }
+        let peer = conv.peerMemberID(excluding: store.currentMemberID ?? "").flatMap { store.membersByID[$0] }
+        return peer?.displayName ?? "Direct message"
     }
+
+    private var alsoSendLabel: String {
+        conversation?.kind == .channel ? "Also send to \(placeLabel)" : "Also send as direct message"
+    }
+
+    private var workingIndicators: [IMV2WorkingIndicator] {
+        IMV2WorkingLogic.indicators(store.workingByConversation[conversationID] ?? [], rootID: rootID, now: now)
+    }
+
+    private var layoutMode: IMV2ShellMode { nav.activeMode ?? .compactRail }
 
     var body: some View {
+        let factory = IMV2RowActionsFactory(
+            store: store,
+            nav: nav,
+            layoutMode: layoutMode,
+            threadRootID: rootID,
+            onAddReaction: { reactionTarget = $0 },
+            onDelete: { deleteTarget = $0 }
+        )
         VStack(spacing: 0) {
             if isDockedInspector {
                 dockedHeader
                 Rectangle().fill(IMV2Color.hairline).frame(height: 0.5)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if let parent = parentMessage {
-                        IMV2MessageRow(
-                            store: store,
-                            message: parent,
-                            isGrouped: false,
-                            showsThreadSummary: false,
-                            onTapSender: { nav.openMemberProfile($0, in: nav.activeMode ?? .compactRail) },
-                            onOpenThread: {},
-                            onToggleReaction: { emoji in
-                                Task { try? await store.toggleReaction(conversationID: conversationID, messageID: parent.id, emoji: emoji) }
-                            },
-                            onToggleSave: {
-                                let saved = store.savedItems.contains(where: { $0.messageID == parent.id })
-                                Task { try? await store.setLater(conversationID: conversationID, messageID: parent.id, saved: !saved) }
-                            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if let parent = parentMessage {
+                            IMV2MessageRow(
+                                store: store,
+                                message: parent,
+                                isGrouped: false,
+                                timestampStyle: .dayAndTime,
+                                isSaved: store.savedItems.contains { $0.messageID == parent.id && !$0.done },
+                                actions: factory.actions(for: parent, opensThread: false)
+                            )
+                            .id(parent.id)
+                        } else {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .padding(IMV2Space.margin)
+                        }
+
+                        repliesSeparator
+
+                        let items = IMV2StreamBuilder.items(
+                            for: replies,
+                            readCursor: openedReadCursor,
+                            currentMemberID: store.currentMemberID
                         )
-                        .id(parent.id)
-                    }
-
-                    HStack {
-                        Text(replies.count == 1 ? "1 reply" : "\(replies.count) replies")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(IMV2Color.label2)
-                        Rectangle()
-                            .fill(IMV2Color.hairline)
-                            .frame(height: 0.5)
-                    }
-                    .padding(.horizontal, IMV2Space.margin)
-                    .padding(.vertical, IMV2Space.gap)
-
-                    ForEach(replies) { reply in
-                        IMV2MessageRow(
-                            store: store,
-                            message: reply,
-                            isGrouped: false,
-                            showsThreadSummary: false,
-                            onTapSender: { nav.openMemberProfile($0, in: nav.activeMode ?? .compactRail) },
-                            onOpenThread: {},
-                            onToggleReaction: { emoji in
-                                Task { try? await store.toggleReaction(conversationID: conversationID, messageID: reply.id, emoji: emoji) }
-                            },
-                            onToggleSave: {
-                                let saved = store.savedItems.contains(where: { $0.messageID == reply.id })
-                                Task { try? await store.setLater(conversationID: conversationID, messageID: reply.id, saved: !saved) }
+                        ForEach(items) { item in
+                            VStack(alignment: .leading, spacing: 0) {
+                                if item.isFirstUnread {
+                                    IMV2NewMessagesDivider()
+                                }
+                                IMV2MessageRow(
+                                    store: store,
+                                    message: item.message,
+                                    isGrouped: item.isGrouped,
+                                    timestampStyle: .dayAndTime,
+                                    isSaved: store.savedItems.contains { $0.messageID == item.message.id && !$0.done },
+                                    actions: factory.actions(for: item.message, opensThread: false)
+                                )
                             }
-                        )
-                        .id(reply.id)
+                            .id(item.message.id)
+                            .onAppear { noteSeen(item.message) }
+                        }
+                        Color.clear.frame(height: 1).id(Self.bottomID)
+                    }
+                    .frame(maxWidth: IMV2Space.readableMeasure, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, IMV2Space.md)
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollPosition(id: $scrollID, anchor: .top)
+                .scrollDismissesKeyboard(.immediately)
+                .accessibilityIdentifier("thread.stream")
+                .onChange(of: scrollID) { _, newID in
+                    if let newID, newID != Self.bottomID {
+                        nav.setScrollAnchor(newID, for: .thread(conversationID: conversationID, rootID: rootID))
                     }
                 }
-                .padding(.bottom, IMV2Space.margin)
-            }
-            .defaultScrollAnchor(.bottom)
-            .scrollPosition(id: $scrollID, anchor: .top)
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: scrollID) { _, newID in
-                if let newID { nav.setScrollAnchor(newID, for: scrollSurface) }
-            }
-            .onAppear {
-                if let saved = nav.scrollAnchor(for: scrollSurface) {
-                    scrollID = saved
-                }
-                if nav.focusTarget == .composer(conversationID: conversationID, rootID: rootID) {
-                    composerFocused = true
+                .onChange(of: replies.last?.id) { old, _ in
+                    guard old != nil, replies.last?.sender.id == store.currentMemberID else { return }
+                    scrollID = nil
+                    withAnimation(.snappy) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                 }
             }
 
-            VStack(alignment: .leading, spacing: IMV2Space.md) {
-                Button {
-                    alsoSendToChannel.toggle()
-                } label: {
-                    HStack(spacing: IMV2Space.md) {
-                        Image(systemName: alsoSendToChannel ? "checkmark.square.fill" : "square")
-                            .foregroundStyle(alsoSendToChannel ? IMV2Color.accent(for: accent) : IMV2Color.label3)
-                        Text("Also send to \(channelLabel)")
-                            .font(.footnote)
-                            .foregroundStyle(IMV2Color.label2)
-                    }
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, IMV2Space.margin)
+            IMV2WorkingIndicatorBar(store: store, indicators: workingIndicators)
 
-                IMV2ComposerBar(
-                    text: draftBinding,
-                    placeholder: "Reply…",
-                    isSending: isSending,
-                    isFocused: $composerFocused,
-                    onSend: sendReply
-                )
-                .padding(.horizontal, IMV2Space.margin)
-            }
+            IMV2ChatComposer(
+                store: store,
+                nav: nav,
+                conversationID: conversationID,
+                rootID: rootID,
+                placeholder: "Reply…",
+                alsoSendLabel: alsoSendLabel
+            )
+            .padding(.horizontal, IMV2Space.margin)
             .padding(.vertical, IMV2Space.md)
-            .onChange(of: composerFocused) { _, focused in
-                let target = IMV2FocusTarget.composer(conversationID: conversationID, rootID: rootID)
-                if focused {
-                    nav.focusTarget = target
-                } else if nav.focusTarget == target {
-                    nav.focusTarget = nil
+        }
+        .animation(.easeOut(duration: 0.2), value: workingIndicators.map(\.id))
+        .background(IMV2Color.background)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !isDockedInspector {
+                ScreenTitleItem(leading: true) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Thread")
+                            .font(.headline.bold())
+                            .foregroundStyle(IMV2Color.label)
+                        Text(placeLabel)
+                            .font(.caption)
+                            .foregroundStyle(IMV2Color.label3)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                    .gianGlassSurface(in: Capsule())
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("thread.title")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    threadMenu
                 }
             }
         }
-        .background(IMV2Color.background)
-        .navigationTitle("Thread")
-        .navigationBarTitleDisplayMode(.inline)
+        .task(id: rootID) {
+            readMarker.reset()
+            openedReadCursor = store.threadReadCursorByRoot[rootID] ?? 0
+            if let saved = nav.scrollAnchor(for: .thread(conversationID: conversationID, rootID: rootID)) {
+                scrollID = saved
+            }
+        }
+        .sheet(item: $reactionTarget) { message in
+            IMV2EmojiPicker(title: "Add Reaction") { emoji in
+                Task { try? await store.toggleReaction(conversationID: message.conversationID, messageID: message.id, emoji: emoji) }
+            }
+        }
+        .confirmationDialog(
+            "Delete this message?",
+            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+            titleVisibility: .visible,
+            presenting: deleteTarget
+        ) { message in
+            Button("Delete Message", role: .destructive) {
+                Task { try? await store.deleteMessage(conversationID: message.conversationID, messageID: message.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Everyone in the thread will see that it was deleted.")
+        }
+    }
+
+    private var repliesSeparator: some View {
+        HStack(spacing: IMV2Space.gap) {
+            Text(replyCount == 1 ? "1 reply" : "\(replyCount) replies")
+                .font(.subheadline.bold())
+                .foregroundStyle(IMV2Color.label)
+                .accessibilityIdentifier("thread.replyCount")
+            Rectangle()
+                .fill(IMV2Color.hairline)
+                .frame(height: 0.5)
+        }
+        .padding(.horizontal, IMV2Space.margin)
+        .padding(.vertical, IMV2Space.gap)
+        .background(alignment: .top) {
+            Rectangle().fill(IMV2Color.hairline).frame(height: 0.5)
+        }
+    }
+
+    private var threadMenu: some View {
+        Menu("More", systemImage: "ellipsis") {
+            Button("Mark Thread as Read", systemImage: "checkmark.circle") {
+                Task { await markThreadRead() }
+            }
+            Button("Copy Link", systemImage: "link") {
+                UIPasteboard.general.string = "gian://im/c/\(conversationID)?root=\(rootID)"
+            }
+        }
+        .accessibilityLabel("Thread options")
     }
 
     private var dockedHeader: some View {
@@ -480,11 +685,15 @@ struct IMV2ThreadView: View {
                 Text("Thread")
                     .font(.headline.bold())
                     .foregroundStyle(IMV2Color.label)
-                Text(channelLabel)
+                Text(placeLabel)
                     .font(.footnote)
                     .foregroundStyle(IMV2Color.label3)
             }
             Spacer()
+            threadMenu
+                .labelStyle(.iconOnly)
+                .foregroundStyle(IMV2Color.label2)
+                .frame(width: 32, height: 32)
             Button {
                 nav.popPane()
             } label: {
@@ -501,335 +710,21 @@ struct IMV2ThreadView: View {
         .padding(.vertical, 10)
     }
 
-    private func sendReply() {
-        let body = store.draftText(conversationID: conversationID, rootID: rootID)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, !isSending else { return }
-        isSending = true
-        Task {
-            defer { isSending = false }
-            _ = try? await store.sendMessage(
-                conversationID: conversationID,
-                body: body,
-                rootID: rootID,
-                alsoSend: alsoSendToChannel
-            )
+    private func noteSeen(_ message: IMV2Message) {
+        guard message.deliveryState == .sent, message.seq > 0 else { return }
+        let store = store
+        let conversationID = conversationID
+        let rootID = rootID
+        readMarker.noteSeen(
+            message.seq,
+            currentCursor: { store.threadReadCursorByRoot[rootID] ?? 0 },
+            mark: { seq in try? await store.markThreadRead(conversationID: conversationID, rootID: rootID, seq: seq) }
+        )
+    }
+
+    private func markThreadRead() async {
+        if let latest = IMV2ReadSync.latestSeq(in: replies) {
+            try? await store.markThreadRead(conversationID: conversationID, rootID: rootID, seq: latest)
         }
-    }
-}
-
-// MARK: - Slack Message Row
-
-struct IMV2MessageRow: View {
-    let store: IMV2Store
-    let message: IMV2Message
-    let isGrouped: Bool
-    var showsThreadSummary: Bool = true
-    var onTapSender: (String) -> Void
-    var onOpenThread: () -> Void
-    var onToggleReaction: (String) -> Void
-    var onToggleSave: () -> Void
-
-    @Environment(\.gianAccent) private var accent
-
-    private var sender: IMV2Member? {
-        store.membersByID[message.sender.id]
-    }
-
-    private var senderName: String {
-        sender?.displayName ?? message.sender.id
-    }
-
-    private var isBot: Bool {
-        sender?.isBot == true || message.sender.kind == .bot
-    }
-
-    private var threadReplies: [IMV2Message] {
-        (store.threadMessagesByRoot[message.id] ?? []).filter { !$0.isDeleted }
-    }
-
-    private var resolvedReplyCount: Int {
-        max(message.replyCount, threadReplies.count)
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: IMV2Space.gap) {
-            if isGrouped {
-                Color.clear
-                    .frame(width: IMV2Space.avatarMessage, height: 1)
-            } else {
-                Button {
-                    onTapSender(message.sender.id)
-                } label: {
-                    IMV2MemberAvatar(
-                        member: sender,
-                        fallbackName: senderName,
-                        isSelf: message.sender.id == store.currentMemberID,
-                        size: IMV2Space.avatarMessage
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                if !isGrouped {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Button {
-                            onTapSender(message.sender.id)
-                        } label: {
-                            Text(senderName)
-                                .font(.body.bold())
-                                .foregroundStyle(IMV2Color.label)
-                        }
-                        .buttonStyle(.plain)
-
-                        if isBot {
-                            IMV2BotTag()
-                        }
-
-                        Text(IMV2TimeFormat.messageTime(message.createdAt))
-                            .font(.footnote)
-                            .foregroundStyle(IMV2Color.label3)
-
-                        if message.isEdited {
-                            Text("(edited)")
-                                .font(.caption2)
-                                .foregroundStyle(IMV2Color.label3)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-
-                // Reuses Gian's MarkdownView from UI/Transcript/
-                MarkdownView(source: message.body)
-                    .foregroundStyle(IMV2Color.label)
-
-                if !message.attachments.isEmpty {
-                    attachmentsView
-                }
-
-                if !message.reactions.isEmpty {
-                    reactionsRow
-                }
-
-                if showsThreadSummary && resolvedReplyCount > 0 {
-                    threadSummaryRow
-                }
-
-                if message.deliveryState == .sending {
-                    Text("Sending…")
-                        .font(.caption)
-                        .foregroundStyle(IMV2Color.label3)
-                } else if message.deliveryState == .failed {
-                    Text("Not sent")
-                        .font(.caption)
-                        .foregroundStyle(IMV2Color.badge)
-                }
-            }
-        }
-        .padding(.horizontal, IMV2Space.margin)
-        .padding(.vertical, isGrouped ? IMV2Space.sm : 8)
-        .contextMenu {
-            Button("Reply in Thread", systemImage: "text.bubble", action: onOpenThread)
-            Button("React ✅", systemImage: "face.smiling") { onToggleReaction("✅") }
-            Button("Save for Later", systemImage: "bookmark", action: onToggleSave)
-        }
-    }
-
-    private var attachmentsView: some View {
-        VStack(alignment: .leading, spacing: IMV2Space.md) {
-            let images = message.attachments.filter { $0.contentType.hasPrefix("image/") }
-            let files = message.attachments.filter { !$0.contentType.hasPrefix("image/") }
-
-            if !images.isEmpty {
-                HStack(spacing: IMV2Space.md) {
-                    ForEach(images.prefix(2)) { att in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Image(systemName: "photo")
-                                .font(.title2)
-                                .foregroundStyle(IMV2Color.label3)
-                            Text(att.name)
-                                .font(.caption)
-                                .foregroundStyle(IMV2Color.label2)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: 140, minHeight: 74)
-                        .padding(IMV2Space.md)
-                        .background(IMV2Color.surface2, in: RoundedRectangle(cornerRadius: IMV2Radius.medium, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: IMV2Radius.medium, style: .continuous)
-                                .stroke(IMV2Color.hairline, lineWidth: 0.5)
-                        )
-                    }
-                }
-            }
-
-            ForEach(files) { file in
-                HStack(spacing: IMV2Space.gap) {
-                    Image(systemName: "doc.text.fill")
-                        .font(.title3)
-                        .foregroundStyle(IMV2Color.accentText(for: accent))
-                        .frame(width: 34, height: 34)
-                        .background(IMV2Color.accentSoft(for: accent), in: RoundedRectangle(cornerRadius: IMV2Radius.medium, style: .continuous))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(file.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(IMV2Color.label)
-                            .lineLimit(1)
-                        Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                            .font(.caption)
-                            .foregroundStyle(IMV2Color.label3)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(10)
-                .background(IMV2Color.surface, in: RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous)
-                        .stroke(IMV2Color.hairline2, lineWidth: 0.5)
-                )
-            }
-        }
-    }
-
-    private var reactionsRow: some View {
-        HStack(spacing: 6) {
-            let meID = store.currentMemberID ?? ""
-            ForEach(message.reactions, id: \.emoji) { reaction in
-                let isMine = reaction.memberIDs.contains(meID)
-                Button {
-                    onToggleReaction(reaction.emoji)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(reaction.emoji)
-                            .font(.footnote)
-                        Text("\(reaction.count)")
-                            .font(.footnote.bold().monospacedDigit())
-                            .foregroundStyle(isMine ? IMV2Color.accentText(for: accent) : IMV2Color.label2)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        isMine ? IMV2Color.accentSoft(for: accent) : IMV2Color.surface2,
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().stroke(
-                            isMine ? IMV2Color.accent(for: accent) : IMV2Color.hairline,
-                            lineWidth: isMine ? 1 : 0.5
-                        )
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    private var threadSummaryRow: some View {
-        let participantIDs: [String] = {
-            var seen: [String] = []
-            for reply in threadReplies {
-                if !seen.contains(reply.sender.id) {
-                    seen.append(reply.sender.id)
-                }
-                if seen.count == 3 { break }
-            }
-            return seen
-        }()
-
-        return Button(action: onOpenThread) {
-            HStack(spacing: IMV2Space.md) {
-                if !participantIDs.isEmpty {
-                    HStack(spacing: -5) {
-                        ForEach(participantIDs, id: \.self) { pid in
-                            IMV2MemberAvatar(
-                                member: store.membersByID[pid],
-                                fallbackName: pid,
-                                isSelf: pid == store.currentMemberID,
-                                size: IMV2Space.avatarMini
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: IMV2Radius.small, style: .continuous)
-                                    .stroke(IMV2Color.background, lineWidth: 1.5)
-                            )
-                        }
-                    }
-                }
-                Text(resolvedReplyCount == 1 ? "1 reply" : "\(resolvedReplyCount) replies")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(IMV2Color.accentText(for: accent))
-                if let lastAt = message.lastReplyAt ?? threadReplies.last?.createdAt {
-                    Text("Last reply \(IMV2TimeFormat.short(lastAt))")
-                        .font(.footnote)
-                        .foregroundStyle(IMV2Color.label3)
-                }
-            }
-            .padding(.top, 2)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - Slack Glass Composer Pill
-
-struct IMV2ComposerBar: View {
-    @Binding var text: String
-    let placeholder: String
-    let isSending: Bool
-    var isFocused: FocusState<Bool>.Binding
-    var onSend: () -> Void
-
-    @Environment(\.gianAccent) private var accent
-
-    private var hasDraft: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: IMV2Space.md) {
-            Image(systemName: "plus")
-                .font(.body.weight(.medium))
-                .foregroundStyle(IMV2Color.label2)
-                .frame(width: 30, height: 30)
-                .background(IMV2Color.fill, in: Circle())
-                .accessibilityHidden(true)
-
-            TextField(placeholder, text: $text, axis: .vertical)
-                .font(.body)
-                .foregroundStyle(IMV2Color.label)
-                .lineLimit(1...5)
-                .focused(isFocused)
-                .submitLabel(.send)
-                .onSubmit {
-                    if hasDraft { onSend() }
-                }
-
-            if hasDraft {
-                Button(action: onSend) {
-                    Image(systemName: "arrow.up")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(IMV2Color.onAccent)
-                        .frame(width: 32, height: 32)
-                        .background(IMV2Color.accent(for: accent), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSending)
-                .accessibilityLabel("Send message")
-            } else {
-                HStack(spacing: 10) {
-                    Image(systemName: "face.smiling")
-                    Image(systemName: "mic")
-                }
-                .font(.body)
-                .foregroundStyle(IMV2Color.label3)
-                .accessibilityHidden(true)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(minHeight: IMV2Space.pillHeight)
-        .background(IMV2Color.surface, in: Capsule())
-        .overlay(Capsule().stroke(IMV2Color.hairline2, lineWidth: 0.5))
     }
 }

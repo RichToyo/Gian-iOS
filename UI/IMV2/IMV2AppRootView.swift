@@ -99,7 +99,7 @@ struct IMV2PreviewContainerView: View {
         }
         .task {
             guard store == nil else { return }
-            store = await IMV2PreviewFixtures.makeStore(authenticated: config.screen != .enroll)
+            store = await IMV2PreviewFixtures.makeStore(authenticated: config.screen != .enroll, screen: config.screen)
         }
     }
 }

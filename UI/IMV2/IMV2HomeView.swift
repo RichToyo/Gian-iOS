@@ -96,12 +96,12 @@ struct IMV2HomeView: View {
                 .accessibilityLabel("Recent conversations")
 
                 Button {
-                    nav.showingPersonalSheet = true
+                    nav.tab = .you
                 } label: {
                     IMV2ToolbarAvatar(member: store.currentMember)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Your profile and appearance")
+                .accessibilityLabel("You: profile, appearance and sign out")
             }
             .verticalPreferredOnDuo()
         }
@@ -141,12 +141,12 @@ struct IMV2HomeView: View {
                 .accessibilityIdentifier("home.quickCard.threads")
 
                 quickCard(
-                    title: "Saved",
+                    title: "Later",
                     subtitle: savedCount == 1 ? "1 item" : "\(savedCount) items",
                     systemImage: "bookmark",
                     highlighted: false
                 ) {
-                    nav.tab = .later
+                    nav.showingLater = true
                 }
                 .accessibilityIdentifier("home.quickCard.saved")
 
@@ -325,7 +325,7 @@ struct IMV2HomeView: View {
 
     private func selfDMRow(_ me: IMV2Member) -> some View {
         Button {
-            nav.showingPersonalSheet = true
+            nav.tab = .you
         } label: {
             HStack(spacing: IMV2Space.gap) {
                 IMV2MemberAvatar(

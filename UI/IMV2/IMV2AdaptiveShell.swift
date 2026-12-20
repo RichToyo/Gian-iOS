@@ -52,7 +52,18 @@ struct IMV2AdaptiveShell: View {
     }
 
     private var unreadActivityCount: Int {
-        store.mentionMessages.count
+        store.unreadActivityCount
+    }
+
+    private var isPreview: Bool { initialPreviewScreen != nil }
+
+    /// Offline previews draw fictional images; live builds download through Gian-IM.
+    private var attachmentLoader: any IMV2AttachmentLoading {
+        if isPreview { return IMV2PreviewAttachmentLoader() }
+        if let credentials = store.authState.credentials {
+            return IMV2LiveAttachmentLoader(credentials: credentials)
+        }
+        return IMV2UnavailableAttachmentLoader()
     }
 
     var body: some View {
@@ -112,18 +123,13 @@ struct IMV2AdaptiveShell: View {
                 nav.selectConversation(conversationID, in: layout.mode)
             }
         }
-        .sheet(isPresented: $nav.showingPersonalSheet) {
-            IMV2PersonalSheet(
-                store: store,
-                appearance: Binding(
-                    get: { appearance },
-                    set: { storedAppearance = $0.rawValue }
-                ),
-                accent: Binding(
-                    get: { accent },
-                    set: { storedAccent = $0.rawValue }
-                )
-            )
+        .fullScreenCover(item: $nav.lightbox) { state in
+            IMV2LightboxView(store: store, state: state) {
+                nav.lightbox = nil
+            }
+            .environment(\.imv2AttachmentLoader, attachmentLoader)
+            .environment(\.imv2ReferenceDate, isPreview ? IMV2PreviewFixtures.referenceNow : nil)
+            .environment(\.gianAccent, accent)
         }
         .sheet(isPresented: $nav.showingHistorySheet) {
             IMV2RecentHistorySheet(
@@ -155,6 +161,8 @@ struct IMV2AdaptiveShell: View {
         }
         .tint(IMV2Color.accent(for: accent))
         .environment(\.gianAccent, accent)
+        .environment(\.imv2AttachmentLoader, attachmentLoader)
+        .environment(\.imv2ReferenceDate, isPreview ? IMV2PreviewFixtures.referenceNow : nil)
         .environment(\.globalActionsAtBottom, layout.usesVerticalRail)
         .environment(\.titlesLeading, layout.usesLeadingTitles)
         .preferredColorScheme(appearance.colorScheme)
@@ -163,7 +171,7 @@ struct IMV2AdaptiveShell: View {
     // MARK: - Root TabView (System Right-Edge Rail on Duo Outer/Landscape, Floating Pill in Inner Portrait)
 
     private var mainTabs: some View {
-        TabView(selection: $nav.tab) {
+        TabView(selection: tabSelection) {
             Tab("Home", systemImage: "house", value: IMV2Tab.home) {
                 tabRootContainer(for: .home)
             }
@@ -178,34 +186,55 @@ struct IMV2AdaptiveShell: View {
             }
             .badge(unreadActivityCount)
 
-            Tab("Later", systemImage: "bookmark", value: IMV2Tab.later) {
-                tabRootContainer(for: .later)
+            Tab("You", systemImage: "person.crop.circle", value: IMV2Tab.you) {
+                tabRootContainer(for: .you)
             }
 
             Tab(value: IMV2Tab.search, role: .search) {
                 NavigationStack {
-                    IMV2SearchView(
-                        store: store,
-                        query: $searchQuery,
-                        onSelectConversation: { convID in
-                            nav.tab = .home
-                            nav.selectConversation(convID, in: layout.mode)
-                        },
-                        onSelectMessage: { message in
-                            nav.tab = .home
-                            if let rootID = message.rootID, !rootID.isEmpty {
-                                nav.openThread(conversationID: message.conversationID, rootID: rootID)
-                                nav.setScrollAnchor(message.id, for: .thread(conversationID: message.conversationID, rootID: rootID))
-                            } else {
-                                nav.selectConversation(message.conversationID, in: layout.mode)
-                                nav.setScrollAnchor(message.id, for: .conversation(message.conversationID))
-                            }
-                        }
-                    )
+                    searchView
                 }
             }
         }
         .tabViewStyle(.tabBarOnly)
+    }
+
+    /// Tab taps by the user. In inner portrait the lists live in the drawer,
+    /// so switching to another list tab opens it; otherwise the conversation
+    /// would stay on screen and the tap would look like it did nothing.
+    private var tabSelection: Binding<IMV2Tab> {
+        Binding(
+            get: { nav.tab },
+            set: { newTab in
+                if newTab != nav.tab, newTab != .search, layout.mode == .regularPortraitHorizontal {
+                    nav.columnVisibility = .all
+                }
+                nav.tab = newTab
+            }
+        )
+    }
+
+    private var searchView: some View {
+        IMV2SearchView(
+            store: store,
+            query: $searchQuery,
+            recentIDs: nav.recentConversationIDs,
+            onSelectConversation: { convID in
+                nav.tab = .home
+                nav.showingLater = false
+                nav.selectConversation(convID, in: layout.mode)
+            },
+            onSelectMessage: { message in
+                nav.tab = .home
+                nav.showingLater = false
+                nav.openMessage(
+                    conversationID: message.conversationID,
+                    messageID: message.id,
+                    rootID: message.rootID,
+                    in: layout.mode
+                )
+            }
+        )
     }
 
     @ViewBuilder
@@ -220,31 +249,23 @@ struct IMV2AdaptiveShell: View {
 
     // MARK: - Compact Layout (Outer Cover 466×678pt)
 
-    private var compactPath: Binding<[IMV2CompactRoute]> {
+    /// The folded stack is derived from the navigation model, so fold/unfold
+    /// rebuilds it exactly: Home's Later list (when open), then the
+    /// conversation, then its thread.
+    private func compactPath(for tab: IMV2Tab) -> Binding<[IMV2CompactRoute]> {
         Binding(
-            get: {
-                guard let convID = nav.selectedConversationID else { return [] }
-                if let rootID = nav.activeThreadRootID {
-                    return [.conversation(convID), .thread(conversationID: convID, rootID: rootID)]
-                }
-                return [.conversation(convID)]
-            },
-            set: { newPath in
-                if newPath.isEmpty {
-                    nav.returnHomeCompact()
-                } else if newPath.count == 1, case .conversation(let convID) = newPath[0] {
-                    nav.selectedConversationID = convID
-                    nav.closeAllPanes()
-                }
-            }
+            get: { IMV2CompactPath.routes(nav: nav, tab: tab) },
+            set: { newPath in IMV2CompactPath.apply(newPath, to: nav, tab: tab) }
         )
     }
 
     private func compactStack(for tab: IMV2Tab) -> some View {
-        NavigationStack(path: compactPath) {
+        NavigationStack(path: compactPath(for: tab)) {
             sidebarFeedContent(for: tab, isSidebar: false, isNarrowHeader: false)
                 .navigationDestination(for: IMV2CompactRoute.self) { route in
                     switch route {
+                    case .later:
+                        IMV2LaterView(store: store, nav: nav, layoutMode: layout.mode)
                     case .conversation(let convID):
                         IMV2ConversationView(
                             store: store,
@@ -428,32 +449,25 @@ struct IMV2AdaptiveShell: View {
     private func sidebarFeedContent(for tab: IMV2Tab, isSidebar: Bool, isNarrowHeader: Bool) -> some View {
         switch tab {
         case .home:
-            IMV2HomeView(
-                store: store,
-                nav: nav,
-                isSidebar: isSidebar,
-                isNarrowHeader: isNarrowHeader,
-                layoutMode: layout.mode
-            )
+            if isSidebar && nav.showingLater {
+                IMV2LaterView(store: store, nav: nav, layoutMode: layout.mode, showsBackToHome: true)
+            } else {
+                IMV2HomeView(
+                    store: store,
+                    nav: nav,
+                    isSidebar: isSidebar,
+                    isNarrowHeader: isNarrowHeader,
+                    layoutMode: layout.mode
+                )
+            }
         case .dms:
             IMV2DMsView(store: store, nav: nav, isSidebar: isSidebar, layoutMode: layout.mode)
         case .activity:
             IMV2ActivityView(store: store, nav: nav, layoutMode: layout.mode)
-        case .later:
-            IMV2LaterView(store: store, nav: nav, layoutMode: layout.mode)
+        case .you:
+            IMV2YouView(store: store)
         case .search:
-            IMV2SearchView(
-                store: store,
-                query: $searchQuery,
-                onSelectConversation: { convID in
-                    nav.tab = .home
-                    nav.selectConversation(convID, in: layout.mode)
-                },
-                onSelectMessage: { message in
-                    nav.tab = .home
-                    nav.selectConversation(message.conversationID, in: layout.mode)
-                }
-            )
+            searchView
         }
     }
 
@@ -468,7 +482,8 @@ struct IMV2AdaptiveShell: View {
     private func applyModeTransition(_ newMode: IMV2ShellMode) {
         nav.handleModeTransition(to: newMode, defaultConversationID: defaultConversationID)
         // Preview screen override for portrait sidebar drawer screenshot.
-        if initialPreviewScreen == .drawer, newMode == .regularPortraitHorizontal {
+        if let screen = initialPreviewScreen, newMode == .regularPortraitHorizontal,
+           [.drawer, .dms, .activity, .later, .you].contains(screen) {
             nav.columnVisibility = .all
         }
     }
@@ -505,12 +520,31 @@ struct IMV2AdaptiveShell: View {
             nav.selectedConversationID = layout.mode == .compactRail ? nil : IMV2PreviewFixtures.buildChannelID
             nav.closeAllPanes()
         case .later:
-            nav.tab = .later
+            nav.tab = .home
+            nav.showingLater = true
             nav.selectedConversationID = layout.mode == .compactRail ? nil : IMV2PreviewFixtures.releaseChannelID
+            nav.closeAllPanes()
+        case .you:
+            nav.tab = .you
+            nav.selectedConversationID = layout.mode == .compactRail ? nil : IMV2PreviewFixtures.generalChannelID
             nav.closeAllPanes()
         case .search:
             nav.tab = .search
             searchQuery = "rel"
+        case .lightbox:
+            nav.tab = .home
+            nav.selectedConversationID = IMV2PreviewFixtures.releaseChannelID
+            nav.closeAllPanes()
+            nav.lightbox = IMV2LightboxState(
+                conversationID: IMV2PreviewFixtures.releaseChannelID,
+                messageID: IMV2PreviewFixtures.releaseThreadRootID,
+                index: 0
+            )
+        case .mention:
+            nav.tab = .home
+            nav.selectedConversationID = IMV2PreviewFixtures.generalChannelID
+            nav.closeAllPanes()
+            // The "@" draft is seeded by IMV2PreviewFixtures.makeStore(screen:).
         case .channel:
             nav.tab = .home
             nav.selectedConversationID = IMV2PreviewFixtures.releaseChannelID

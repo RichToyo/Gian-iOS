@@ -4,11 +4,13 @@ import GianCore
 
 // MARK: - Navigation Value Types
 
+/// Home · DMs · Activity · You, plus the Search circle. Later (saved items)
+/// opens from Home's Later card.
 enum IMV2Tab: String, CaseIterable, Hashable, Codable, Sendable {
     case home
     case dms
     case activity
-    case later
+    case you
     case search
 }
 
@@ -34,6 +36,7 @@ enum IMV2FocusTarget: Hashable, Codable, Sendable {
 }
 
 enum IMV2CompactRoute: Hashable, Sendable {
+    case later
     case conversation(String)
     case thread(conversationID: String, rootID: String)
 }
@@ -222,11 +225,20 @@ final class IMV2NavigationModel {
     var scrollAnchorBySurface: [IMV2ScrollSurface: String] = [:]
     var focusTarget: IMV2FocusTarget?
 
+    /// Home's Later list is open (pushed on the folded display, in the sidebar when unfolded).
+    var showingLater: Bool = false
+    /// A message being edited; survives fold/unfold with the composer that owns it.
+    var editing: IMV2EditingState?
+    /// Threads whose composer has "Also send to #channel" ticked.
+    var alsoSendRootIDs: Set<String> = []
+    /// A message to flash once when its conversation opens (from Search, Activity, Later).
+    var highlightedMessageID: String?
+
     /// Transient UI state (closed on fold/unfold/rotation per duo/SPEC.md §8).
     var showingComposeSheet: Bool = false
-    var showingPersonalSheet: Bool = false
     var showingHistorySheet: Bool = false
     var showingCompactProfileMemberID: String?
+    var lightbox: IMV2LightboxState?
     var recentConversationIDs: [String] = []
 
     /// Tracks the last applied layout mode to manage sidebar transitions cleanly.
@@ -253,6 +265,9 @@ final class IMV2NavigationModel {
         if changed {
             paneStack.removeAll()
             showingCompactProfileMemberID = nil
+            if editing?.conversationID != conversationID {
+                editing = nil
+            }
         }
         if let conversationID {
             recordRecent(conversationID)
@@ -268,6 +283,25 @@ final class IMV2NavigationModel {
         recordRecent(conversationID)
         paneStack = [.thread(rootID: rootID)]
         showingCompactProfileMemberID = nil
+        if let editing, editing.conversationID != conversationID || (editing.rootID != nil && editing.rootID != rootID) {
+            self.editing = nil
+        }
+        if activeMode == .regularPortraitHorizontal {
+            columnVisibility = .detailOnly
+        }
+    }
+
+    /// Opens a message from Search, Activity or Later: its thread when it is a
+    /// reply, otherwise its conversation scrolled to it with a brief highlight.
+    func openMessage(conversationID: String, messageID: String, rootID: String?, in mode: IMV2ShellMode) {
+        if let rootID, !rootID.isEmpty {
+            openThread(conversationID: conversationID, rootID: rootID)
+            setScrollAnchor(messageID, for: .thread(conversationID: conversationID, rootID: rootID))
+        } else {
+            selectConversation(conversationID, in: mode)
+            setScrollAnchor(messageID, for: .conversation(conversationID))
+            highlightedMessageID = messageID
+        }
     }
 
     func openMemberProfile(_ memberID: String, in mode: IMV2ShellMode) {
@@ -336,6 +370,9 @@ final class IMV2NavigationModel {
 
         // Close transient menus/sheets on geometry transitions (SPEC §8).
         showingHistorySheet = false
+        if previous != nil {
+            lightbox = nil
+        }
         if newMode != .compactRail {
             showingCompactProfileMemberID = nil
         }
@@ -439,6 +476,41 @@ final class IMV2NavigationModel {
         recentConversationIDs.insert(conversationID, at: 0)
         if recentConversationIDs.count > 12 {
             recentConversationIDs = Array(recentConversationIDs.prefix(12))
+        }
+    }
+}
+
+// MARK: - Folded Navigation Path
+
+/// Maps the navigation model to the folded display's stack and back.
+enum IMV2CompactPath {
+    @MainActor
+    static func routes(nav: IMV2NavigationModel, tab: IMV2Tab) -> [IMV2CompactRoute] {
+        var path: [IMV2CompactRoute] = []
+        if tab == .home && nav.showingLater {
+            path.append(.later)
+        }
+        guard let convID = nav.selectedConversationID else { return path }
+        path.append(.conversation(convID))
+        if let rootID = nav.activeThreadRootID {
+            path.append(.thread(conversationID: convID, rootID: rootID))
+        }
+        return path
+    }
+
+    /// Applies a path the system changed (Back, swipe back).
+    @MainActor
+    static func apply(_ newPath: [IMV2CompactRoute], to nav: IMV2NavigationModel, tab: IMV2Tab) {
+        let startsWithLater = newPath.first == .later
+        if tab == .home {
+            nav.showingLater = startsWithLater
+        }
+        let rest = startsWithLater ? Array(newPath.dropFirst()) : newPath
+        if rest.isEmpty {
+            nav.returnHomeCompact()
+        } else if rest.count == 1, case .conversation(let convID) = rest[0] {
+            nav.selectedConversationID = convID
+            nav.closeAllPanes()
         }
     }
 }

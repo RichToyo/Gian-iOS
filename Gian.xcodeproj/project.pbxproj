@@ -586,6 +586,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Gian;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the QR code shown by a Host to pair it.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save images from chats to your photo library.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -619,6 +620,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Gian;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the QR code shown by a Host to pair it.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Save images from chats to your photo library.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

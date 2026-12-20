@@ -13,19 +13,41 @@ import GianCore
 @MainActor
 final class IMV2DuoSnapshotTests: XCTestCase {
 
-    func testRenderInnerPortraitAndLandscapeLightAndDark() async throws {
-        let outDir = ProcessInfo.processInfo.environment["IMV2_SNAPSHOT_OUT"]
+    private typealias Spec = (name: String, size: CGSize, screen: IMV2PreviewScreen, style: UIUserInterfaceStyle)
 
-        let specs: [(name: String, size: CGSize, screen: IMV2PreviewScreen, style: UIUserInterfaceStyle)] = [
-            ("inner-portrait-channel-light", CGSize(width: 669, height: 951), .channel, .light),
-            ("inner-portrait-channel-dark", CGSize(width: 669, height: 951), .channel, .dark),
-            ("inner-portrait-drawer-light", CGSize(width: 669, height: 951), .drawer, .light),
-            ("inner-portrait-drawer-dark", CGSize(width: 669, height: 951), .drawer, .dark),
-            ("inner-landscape-channel-light", CGSize(width: 951, height: 669), .channel, .light),
-            ("inner-landscape-channel-dark", CGSize(width: 951, height: 669), .channel, .dark),
-            ("inner-landscape-thread-light", CGSize(width: 951, height: 669), .thread, .light),
-            ("inner-landscape-thread-dark", CGSize(width: 951, height: 669), .thread, .dark),
+    private static let portrait = CGSize(width: 669, height: 951)
+    private static let landscape = CGSize(width: 951, height: 669)
+
+    func testRenderInnerPortraitAndLandscapeLightAndDark() async throws {
+        let specs: [Spec] = [
+            ("inner-portrait-channel-light", Self.portrait, .channel, .light),
+            ("inner-portrait-channel-dark", Self.portrait, .channel, .dark),
+            ("inner-portrait-drawer-light", Self.portrait, .drawer, .light),
+            ("inner-portrait-drawer-dark", Self.portrait, .drawer, .dark),
+            ("inner-landscape-channel-light", Self.landscape, .channel, .light),
+            ("inner-landscape-channel-dark", Self.landscape, .channel, .dark),
+            ("inner-landscape-thread-light", Self.landscape, .thread, .light),
+            ("inner-landscape-thread-dark", Self.landscape, .thread, .dark),
         ]
+        try await render(specs)
+    }
+
+    /// M2 screens on both inner orientations, light and dark.
+    func testRenderM2ScreensInnerPortraitAndLandscape() async throws {
+        let screens: [IMV2PreviewScreen] = [.dm, .thread, .lightbox, .mention, .dms, .activity, .search, .you, .later]
+        var specs: [Spec] = []
+        for screen in screens {
+            for (orientation, size) in [("portrait", Self.portrait), ("landscape", Self.landscape)] {
+                for (styleName, style) in [("light", UIUserInterfaceStyle.light), ("dark", .dark)] {
+                    specs.append(("m2-inner-\(orientation)-\(screen.rawValue)-\(styleName)", size, screen, style))
+                }
+            }
+        }
+        try await render(specs)
+    }
+
+    private func render(_ specs: [Spec]) async throws {
+        let outDir = ProcessInfo.processInfo.environment["IMV2_SNAPSHOT_OUT"]
 
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes
@@ -34,7 +56,7 @@ final class IMV2DuoSnapshotTests: XCTestCase {
         )
 
         for spec in specs {
-            let store = await IMV2PreviewFixtures.makeStore(authenticated: true)
+            let store = await IMV2PreviewFixtures.makeStore(authenticated: true, screen: spec.screen)
             let nav = IMV2NavigationModel()
             let appearanceName = spec.style == .dark ? IMV2Appearance.dark.rawValue : IMV2Appearance.light.rawValue
             UserDefaults.standard.set(appearanceName, forKey: IMV2Preferences.appearanceStorageKey)
