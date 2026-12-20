@@ -25,6 +25,7 @@ struct IMV2AdaptiveShell: View {
     @State private var fallbackSize: CGSize = .zero
     @State private var didRestoreInitialState = false
     @State private var searchQuery: String = ""
+    @State private var storeSyncTask: Task<Void, Never>?
 
     private var accent: GianAccent {
         GianAccent(rawValue: storedAccent) ?? IMV2Preferences.defaultAccent
@@ -57,13 +58,11 @@ struct IMV2AdaptiveShell: View {
 
     private var isPreview: Bool { initialPreviewScreen != nil }
 
-    /// Offline previews draw fictional images; live builds download through Gian-IM.
+    /// Offline previews draw fictional images; live builds go through
+    /// `IMV2Store.attachmentData` (memory and disk cache, then Gian-IM).
     private var attachmentLoader: any IMV2AttachmentLoading {
         if isPreview { return IMV2PreviewAttachmentLoader() }
-        if let credentials = store.authState.credentials {
-            return IMV2LiveAttachmentLoader(credentials: credentials)
-        }
-        return IMV2UnavailableAttachmentLoader()
+        return IMV2StoreAttachmentLoader(store: store)
     }
 
     var body: some View {
@@ -96,17 +95,20 @@ struct IMV2AdaptiveShell: View {
             }
             applyModeTransition(layout.mode)
         }
-        .onChange(of: nav.selectedConversationID) { _, newID in
-            Task { await store.selectConversation(newID) }
+        // One combined target: a jump into another conversation's thread is a
+        // single change, so selecting the conversation can't close the thread.
+        .onChange(of: nav.storeTarget, initial: true) { _, target in
+            syncStore(to: target)
             persistNavSnapshot()
         }
-        .onChange(of: nav.activeThreadRootID) { _, rootID in
-            if let rootID, let convID = nav.selectedConversationID {
-                Task { await store.openThread(conversationID: convID, rootID: rootID) }
-            } else {
-                store.closeThread()
-            }
-            persistNavSnapshot()
+        // `initial`: a tap that launched the app is queued before the shell exists.
+        .onChange(of: store.pendingDeepLinkRoute, initial: true) { _, route in
+            guard route != nil else { return }
+            Task { await store.consumePendingDeepLinkRoute() }
+        }
+        .onChange(of: store.deepLinkRequest) { _, request in
+            guard let request else { return }
+            nav.openPushRoute(request.route, in: layout.mode)
         }
         .onChange(of: nav.tab) { _, _ in
             persistNavSnapshot()
@@ -266,6 +268,8 @@ struct IMV2AdaptiveShell: View {
                     switch route {
                     case .later:
                         IMV2LaterView(store: store, nav: nav, layoutMode: layout.mode)
+                    case .threads:
+                        IMV2ThreadsView(store: store, nav: nav, layoutMode: layout.mode)
                     case .conversation(let convID):
                         IMV2ConversationView(
                             store: store,
@@ -278,8 +282,7 @@ struct IMV2AdaptiveShell: View {
                             store: store,
                             nav: nav,
                             conversationID: convID,
-                            rootID: rootID,
-                            isDockedInspector: false
+                            rootID: rootID
                         )
                     }
                 }
@@ -292,33 +295,19 @@ struct IMV2AdaptiveShell: View {
         layout.panePresentation(for: nav.topPane, sidebarVisible: nav.isSidebarVisible)
     }
 
-    private var isDockedPaneActive: Bool {
-        panePresentation == .dockedInspector && nav.topPane != nil
-    }
-
+    /// The whole pane stack as pages of the detail `NavigationStack`
+    /// (thread, then a profile opened from it, ...). Back pops one pane.
     private var detailReplacePath: Binding<[IMV2DetailRoute]> {
         Binding(
             get: {
                 guard panePresentation == .replaceDetail,
-                      let convID = nav.selectedConversationID,
-                      let topPane = nav.topPane else { return [] }
-                switch topPane {
-                case .thread(let rootID):
-                    return [.thread(conversationID: convID, rootID: rootID)]
-                case .memberProfile(let memberID):
-                    return [.memberProfile(memberID)]
-                }
+                      let convID = nav.selectedConversationID else { return [] }
+                return IMV2DetailPath.routes(for: nav.paneStack, conversationID: convID)
             },
             set: { newPath in
-                if newPath.isEmpty {
-                    nav.closeAllPanes()
-                }
+                nav.truncatePanes(to: newPath.count)
             }
         )
-    }
-
-    private var isNarrowThreeColumnSidebar: Bool {
-        layout.mode == .regularLandscapeRail && isDockedPaneActive && nav.isSidebarVisible
     }
 
     @ViewBuilder
@@ -327,55 +316,40 @@ struct IMV2AdaptiveShell: View {
             sidebarFeedContent(
                 for: tab,
                 isSidebar: true,
-                isNarrowHeader: isNarrowThreeColumnSidebar
+                isNarrowHeader: false
             )
             .navigationSplitViewColumnWidth(
                 min: layout.sidebarMin,
-                ideal: isNarrowThreeColumnSidebar ? layout.sidebarMin : layout.sidebarIdeal,
-                max: isNarrowThreeColumnSidebar ? 260 : layout.sidebarMax
+                ideal: layout.sidebarIdeal,
+                max: layout.sidebarMax
             )
         } detail: {
-            HStack(spacing: 0) {
-                NavigationStack(path: detailReplacePath) {
-                    detailConversationSurface
-                        .navigationDestination(for: IMV2DetailRoute.self) { route in
-                            switch route {
-                            case .thread(let convID, let rootID):
-                                IMV2ThreadView(
+            NavigationStack(path: detailReplacePath) {
+                detailConversationSurface
+                    .navigationDestination(for: IMV2DetailRoute.self) { route in
+                        switch route {
+                        case .thread(let convID, let rootID):
+                            IMV2ThreadView(
+                                store: store,
+                                nav: nav,
+                                conversationID: convID,
+                                rootID: rootID
+                            )
+                        case .memberProfile(let memberID):
+                            if let member = store.membersByID[memberID] {
+                                IMV2MemberProfileView(
                                     store: store,
-                                    nav: nav,
-                                    conversationID: convID,
-                                    rootID: rootID,
-                                    isDockedInspector: false
+                                    member: member,
+                                    onStartDM: { dmID in
+                                        nav.closeAllPanes()
+                                        nav.selectConversation(dmID, in: layout.mode)
+                                    }
                                 )
-                            case .memberProfile(let memberID):
-                                if let member = store.membersByID[memberID] {
-                                    IMV2MemberProfileView(
-                                        store: store,
-                                        member: member,
-                                        onStartDM: { dmID in
-                                            nav.closeAllPanes()
-                                            nav.selectConversation(dmID, in: layout.mode)
-                                        }
-                                    )
-                                }
                             }
                         }
-                }
-                .frame(minWidth: layout.conversationMin, maxWidth: .infinity, maxHeight: .infinity)
-
-                if isDockedPaneActive {
-                    Rectangle()
-                        .fill(IMV2Color.hairline)
-                        .frame(width: 0.5)
-                        .ignoresSafeArea(edges: .vertical)
-
-                    dockedInspectorContent
-                        .frame(width: layout.paneMin)
-                        .frame(maxHeight: .infinity)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
+                    }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(IMV2Color.background)
         }
 
@@ -408,49 +382,13 @@ struct IMV2AdaptiveShell: View {
     }
 
     @ViewBuilder
-    private var dockedInspectorContent: some View {
-        if let topPane = nav.topPane {
-            switch topPane {
-            case .thread(let rootID):
-                if let convID = nav.selectedConversationID ?? defaultConversationID {
-                    IMV2ThreadView(
-                        store: store,
-                        nav: nav,
-                        conversationID: convID,
-                        rootID: rootID,
-                        isDockedInspector: true
-                    )
-                }
-            case .memberProfile(let memberID):
-                if let member = store.membersByID[memberID] {
-                    NavigationStack {
-                        IMV2MemberProfileView(
-                            store: store,
-                            member: member,
-                            onStartDM: { dmID in
-                                nav.closeAllPanes()
-                                nav.selectConversation(dmID, in: layout.mode)
-                            }
-                        )
-                        .toolbar {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                Button("Close", systemImage: "xmark") {
-                                    nav.popPane()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     private func sidebarFeedContent(for tab: IMV2Tab, isSidebar: Bool, isNarrowHeader: Bool) -> some View {
         switch tab {
         case .home:
             if isSidebar && nav.showingLater {
                 IMV2LaterView(store: store, nav: nav, layoutMode: layout.mode, showsBackToHome: true)
+            } else if isSidebar && nav.showingThreads {
+                IMV2ThreadsView(store: store, nav: nav, layoutMode: layout.mode, showsBackToHome: true)
             } else {
                 IMV2HomeView(
                     store: store,
@@ -479,11 +417,39 @@ struct IMV2AdaptiveShell: View {
             ?? store.dms.first?.id
     }
 
+    /// Loads what navigation shows. Each new target cancels the previous load,
+    /// and the conversation is selected before its thread opens, in order.
+    private func syncStore(to target: IMV2StoreTarget) {
+        storeSyncTask?.cancel()
+        let store = store
+        storeSyncTask = Task {
+            guard let convID = target.conversationID else {
+                await store.selectConversation(nil)
+                return
+            }
+            if let rootID = target.rootID {
+                if store.selectedConversationID != convID {
+                    await store.selectConversation(convID, preserveThread: true)
+                }
+                guard !Task.isCancelled else { return }
+                if store.activeThreadRootID != rootID || store.selectedConversationID != convID {
+                    await store.openThread(conversationID: convID, rootID: rootID)
+                }
+            } else if store.selectedConversationID != convID || store.activeThreadRootID != nil {
+                if store.selectedConversationID == convID {
+                    store.closeThread()
+                } else {
+                    await store.selectConversation(convID)
+                }
+            }
+        }
+    }
+
     private func applyModeTransition(_ newMode: IMV2ShellMode) {
         nav.handleModeTransition(to: newMode, defaultConversationID: defaultConversationID)
         // Preview screen override for portrait sidebar drawer screenshot.
         if let screen = initialPreviewScreen, newMode == .regularPortraitHorizontal,
-           [.drawer, .dms, .activity, .later, .you].contains(screen) {
+           [.drawer, .dms, .activity, .later, .threads, .you].contains(screen) {
             nav.columnVisibility = .all
         }
     }
@@ -518,6 +484,11 @@ struct IMV2AdaptiveShell: View {
         case .activity:
             nav.tab = .activity
             nav.selectedConversationID = layout.mode == .compactRail ? nil : IMV2PreviewFixtures.buildChannelID
+            nav.closeAllPanes()
+        case .threads:
+            nav.tab = .home
+            nav.showingThreads = true
+            nav.selectedConversationID = layout.mode == .compactRail ? nil : IMV2PreviewFixtures.releaseChannelID
             nav.closeAllPanes()
         case .later:
             nav.tab = .home

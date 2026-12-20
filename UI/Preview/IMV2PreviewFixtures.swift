@@ -18,6 +18,7 @@ enum IMV2PreviewScreen: String, Sendable {
     case you
     case lightbox
     case mention
+    case threads
 }
 
 struct IMV2PreviewLaunchConfig: Sendable, Equatable {
@@ -36,12 +37,23 @@ struct IMV2PreviewLaunchConfig: Sendable, Equatable {
         }
         return IMV2PreviewLaunchConfig(enabled: true, screen: .home)
     }
+
+    /// `-imv2InjectPush '{"gian":{"conversation_id":…,"root_id":…}}'`: an APNs
+    /// payload handled like a notification tap (simulator routing tests).
+    static func injectedPushUserInfo(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> [AnyHashable: Any]? {
+        guard let idx = arguments.firstIndex(of: "-imv2InjectPush"),
+              arguments.indices.contains(idx + 1),
+              let data = arguments[idx + 1].data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object
+    }
 }
 
 enum IMV2PreviewFixtures {
-    static let companyID = "cmp_richlogic"
-    static let workspaceName = IMV2Preferences.workspaceName
-    static let serverURL = URL(string: "https://im.richlogic.example")!
+    static let companyID = "cmp_harborlabs"
+    /// Fictional workspace name, served by the preview `/v1/me`.
+    static let workspaceName = "Harbor Labs"
+    static let serverURL = URL(string: "https://im.harborlabs.example")!
 
     // Fictional reference instant: 2026-12-19 09:42:00 UTC.
     static let referenceNow = Date(timeIntervalSince1970: 1_797_673_320)
@@ -73,6 +85,8 @@ enum IMV2PreviewFixtures {
 
     // Key message IDs
     static let releaseThreadRootID = "msg_rel_04"
+    static let buildThreadRootID = "msg_bld_02"
+    static let generalThreadRootID = "msg_gen_01"
 
     /// Composer text for the `mention` preview: the trailing "@" opens the bot picker.
     static let mentionDraft = "Can one of you look at the flaky upload test? @"
@@ -457,7 +471,31 @@ enum IMV2PreviewFixtures {
                 sender: devActor,
                 body: "@Alex CI is 40% slower since Tuesday. I traced it to the dependency cache key.",
                 mentions: [meActor],
-                createdAt: now.addingTimeInterval(-22 * 60)
+                createdAt: now.addingTimeInterval(-22 * 60),
+                replyCount: 2,
+                lastReplyAt: now.addingTimeInterval(-6 * 60)
+            ),
+            // #build thread on msg_bld_02: Alex replied; Dev Bot's answer was also sent to the channel.
+            IMV2Message(
+                id: "msg_bld_th_01",
+                conversationID: buildChannelID,
+                clientMsgID: "c_bld_th_01",
+                seq: 3,
+                sender: meActor,
+                body: "Can you key the cache on the lockfile hash instead?",
+                rootID: buildThreadRootID,
+                createdAt: now.addingTimeInterval(-10 * 60)
+            ),
+            IMV2Message(
+                id: "msg_bld_th_02",
+                conversationID: buildChannelID,
+                clientMsgID: "c_bld_th_02",
+                seq: 4,
+                sender: devActor,
+                body: "Done. The cache hit ratio is back to 94% on the last three runs.",
+                rootID: buildThreadRootID,
+                alsoSend: true,
+                createdAt: now.addingTimeInterval(-6 * 60)
             ),
 
             // #design-review messages
@@ -492,7 +530,9 @@ enum IMV2PreviewFixtures {
                 reactions: [
                     IMV2Reaction(emoji: "✅", memberIDs: [reviewBotID, mayaID], count: 2),
                 ],
-                createdAt: now.addingTimeInterval(-50 * 60)
+                createdAt: now.addingTimeInterval(-50 * 60),
+                replyCount: 1,
+                lastReplyAt: now.addingTimeInterval(-45 * 60)
             ),
             IMV2Message(
                 id: "msg_gen_02",
@@ -502,6 +542,17 @@ enum IMV2PreviewFixtures {
                 sender: mayaActor,
                 body: "Anytime! Let us know when the draft PR is ready for review.",
                 createdAt: now.addingTimeInterval(-47 * 60)
+            ),
+            // #general thread started by Alex.
+            IMV2Message(
+                id: "msg_gen_th_01",
+                conversationID: generalChannelID,
+                clientMsgID: "c_gen_th_01",
+                seq: 3,
+                sender: reviewActor,
+                body: "M1 checklist is archived in the release doc.",
+                rootID: generalThreadRootID,
+                createdAt: now.addingTimeInterval(-45 * 60)
             ),
 
             // DM with Dev Bot (2 unread)
@@ -553,7 +604,7 @@ enum IMV2PreviewFixtures {
                 clientMsgID: "c_dm_dev_04",
                 seq: 4,
                 sender: devActor,
-                body: "Done: [PR #212 · ci: restore dependency cache](https://git.richlogic.example/app/pull/212)",
+                body: "Done: [PR #212 · ci: restore dependency cache](https://git.harborlabs.example/app/pull/212)",
                 reactions: [
                     IMV2Reaction(emoji: "🚀", memberIDs: [meID], count: 1),
                 ],
@@ -665,6 +716,20 @@ enum IMV2PreviewFixtures {
     static func threadReadCursors() -> [IMV2ThreadReadCursor] {
         [
             IMV2ThreadReadCursor(conversationID: releaseChannelID, memberID: meID, rootID: releaseThreadRootID, seq: 8),
+            IMV2ThreadReadCursor(conversationID: buildChannelID, memberID: meID, rootID: buildThreadRootID, seq: 3),
+            IMV2ThreadReadCursor(conversationID: generalChannelID, memberID: meID, rootID: generalThreadRootID, seq: 3),
+        ]
+    }
+
+    /// Threads Alex follows (served by the preview `/v2/threads/follows`).
+    static func threadFollows() -> [IMV2ThreadFollow] {
+        [
+            IMV2ThreadFollow(
+                conversationID: releaseChannelID,
+                rootID: releaseThreadRootID,
+                memberID: meID,
+                updatedAt: referenceNow.addingTimeInterval(-25 * 60)
+            ),
         ]
     }
 
@@ -734,6 +799,7 @@ enum IMV2PreviewFixtures {
                 )
             }
             try? await cache.setLastEventSeq(42)
+            try? await cache.setMetadata(key: IMV2Store.workspaceNameKey, value: workspaceName)
         }
 
         let store = IMV2Store(
@@ -756,12 +822,16 @@ final class IMV2PreviewTransport: IMV2HTTPTransport, @unchecked Sendable {
     private var members: [IMV2Member]
     private var conversations: [IMV2Conversation]
     private var messages: [IMV2Message]
+    private var savedItems: [IMV2SavedItem]
+    private var follows: [IMV2ThreadFollow]
 
     init(credentials: IMV2SessionCredentials) {
         self.credentials = credentials
         self.members = IMV2PreviewFixtures.members()
         self.conversations = IMV2PreviewFixtures.conversations()
         self.messages = IMV2PreviewFixtures.messages()
+        self.savedItems = IMV2PreviewFixtures.savedItems()
+        self.follows = IMV2PreviewFixtures.threadFollows()
     }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -828,7 +898,8 @@ final class IMV2PreviewTransport: IMV2HTTPTransport, @unchecked Sendable {
                     member: me,
                     device: device,
                     hostedBots: [],
-                    latestSeq: nextSeq
+                    latestSeq: nextSeq,
+                    workspaceName: IMV2PreviewFixtures.workspaceName
                 ))
 
             case ("GET", "/v1/members"):
@@ -842,14 +913,98 @@ final class IMV2PreviewTransport: IMV2HTTPTransport, @unchecked Sendable {
                 let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
                 let convID = items.first(where: { $0.name == "conversation_id" })?.value ?? ""
                 let rootID = items.first(where: { $0.name == "root_id" })?.value ?? ""
+                // Like the server: a root_id page holds the root plus its replies.
                 let filtered = messages.filter { msg in
                     guard msg.conversationID == convID else { return false }
                     if rootID.isEmpty {
                         return msg.isVisibleInMainTimeline
                     }
-                    return msg.rootID == rootID
+                    return msg.id == rootID || msg.rootID == rootID
                 }
                 return try jsonResponse(filtered)
+
+            case ("GET", "/v2/message"):
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let convID = items.first(where: { $0.name == "conversation_id" })?.value ?? ""
+                let messageID = items.first(where: { $0.name == "message_id" })?.value ?? ""
+                guard let found = messages.first(where: { $0.conversationID == convID && $0.id == messageID }) else {
+                    let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (Data(#"{"error":"not_found"}"#.utf8), response)
+                }
+                return try jsonResponse(found)
+
+            case ("GET", "/v2/members"):
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let convID = items.first(where: { $0.name == "conversation_id" })?.value ?? ""
+                let ids = conversations.first(where: { $0.id == convID })?.memberIDs ?? []
+                let list = ids.compactMap { id -> IMV2ConversationMember? in
+                    guard let member = members.first(where: { $0.id == id }) else { return nil }
+                    return IMV2ConversationMember(actor: IMV2Actor(kind: member.kind == .bot ? .bot : .human, id: id))
+                }
+                return try jsonResponse(list)
+
+            case ("GET", "/v2/later"):
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let convID = items.first(where: { $0.name == "conversation_id" })?.value ?? ""
+                return try jsonResponse(savedItems.filter { $0.conversationID == convID })
+
+            case ("POST", "/v2/later/done"):
+                struct DonePayload: Decodable { let conversation_id: String; let message_id: String; let done: Bool }
+                let payload = try decoder.decode(DonePayload.self, from: request.httpBody ?? Data())
+                if let idx = savedItems.firstIndex(where: { $0.conversationID == payload.conversation_id && $0.messageID == payload.message_id }) {
+                    savedItems[idx].done = payload.done
+                }
+                return emptyOK()
+
+            case ("POST", "/v2/later/set"):
+                struct SetPayload: Decodable { let conversation_id: String; let message_id: String; let saved: Bool }
+                let payload = try decoder.decode(SetPayload.self, from: request.httpBody ?? Data())
+                savedItems.removeAll { $0.conversationID == payload.conversation_id && $0.messageID == payload.message_id }
+                if payload.saved {
+                    savedItems.insert(IMV2SavedItem(
+                        conversationID: payload.conversation_id,
+                        messageID: payload.message_id,
+                        memberID: IMV2PreviewFixtures.meID,
+                        createdAt: Date()
+                    ), at: 0)
+                }
+                return emptyOK()
+
+            case ("GET", "/v2/threads/follows"):
+                struct FollowList: Encodable { let follows: [IMV2ThreadFollow] }
+                return try jsonResponse(FollowList(follows: follows.filter(\.following)))
+
+            case ("POST", "/v2/threads/follow"):
+                struct FollowPayload: Decodable { let conversation_id: String; let root_id: String; let following: Bool }
+                let payload = try decoder.decode(FollowPayload.self, from: request.httpBody ?? Data())
+                follows.removeAll { $0.rootID == payload.root_id }
+                follows.append(IMV2ThreadFollow(
+                    conversationID: payload.conversation_id,
+                    rootID: payload.root_id,
+                    memberID: IMV2PreviewFixtures.meID,
+                    following: payload.following,
+                    updatedAt: Date()
+                ))
+                return emptyOK()
+
+            case ("GET", "/v2/events/latest"):
+                struct Latest: Encodable { let seq: Int64 }
+                return try jsonResponse(Latest(seq: 42))
+
+            case ("POST", "/v2/attachments/upload"):
+                nextSeq += 1
+                let body = request.httpBody ?? Data()
+                let header = String(decoding: body.prefix(512), as: UTF8.self)
+                let filename = header.range(of: #"filename="([^"]*)""#, options: .regularExpression)
+                    .map { String(header[$0].dropFirst(10).dropLast()) } ?? "upload.bin"
+                let contentType = header.range(of: #"Content-Type: [^\r\n]+"#, options: .regularExpression)
+                    .map { String(header[$0].dropFirst(14)) } ?? "application/octet-stream"
+                return try jsonResponse(IMV2Attachment(
+                    id: "att_preview_\(nextSeq)",
+                    name: filename,
+                    contentType: contentType,
+                    size: Int64(body.count)
+                ))
 
             case ("POST", "/v2/messages/send"):
                 struct SendPayload: Decodable {

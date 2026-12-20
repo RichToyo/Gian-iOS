@@ -4,22 +4,19 @@ import GianCore
 
 // MARK: - Attachment Loading
 
-/// Fetches attachment bytes. Live builds download through Gian-IM
-/// (`GET /v2/attachments/download`, signed with the device key); preview
-/// builds draw fictional images offline.
+/// Fetches attachment bytes. Live builds go through `IMV2Store` (memory and
+/// disk cache, then `GET /v2/attachments/download`); preview builds draw
+/// fictional images offline.
 protocol IMV2AttachmentLoading: Sendable {
     func data(for attachment: IMV2Attachment, conversationID: String) async throws -> Data
 }
 
-/// Downloads with the signed-in device's credentials.
-/// `IMV2Store` does not expose attachment downloads yet, so this builds its own
-/// `IMV2APIClient` from the same credentials (reported as an API request).
-struct IMV2LiveAttachmentLoader: IMV2AttachmentLoading {
-    let credentials: IMV2SessionCredentials
+/// Loads through `IMV2Store.attachmentData`, which caches in memory and on disk.
+struct IMV2StoreAttachmentLoader: IMV2AttachmentLoading {
+    let store: IMV2Store
 
     func data(for attachment: IMV2Attachment, conversationID: String) async throws -> Data {
-        let client = IMV2APIClient(credentials: credentials)
-        return try await client.downloadAttachment(conversationID: conversationID, attachmentID: attachment.id).data
+        try await store.attachmentData(conversationID: conversationID, attachmentID: attachment.id)
     }
 }
 
@@ -34,18 +31,20 @@ extension EnvironmentValues {
     @Entry var imv2AttachmentLoader: any IMV2AttachmentLoading = IMV2UnavailableAttachmentLoader()
 }
 
-/// Keeps downloaded bytes and decoded images for the session, and writes
-/// files under their own names for sharing.
+/// Keeps decoded images for the session and writes files under their own
+/// names for sharing. Bytes are cached by the loader (`IMV2Store`).
 @MainActor
 final class IMV2AttachmentCache {
     static let shared = IMV2AttachmentCache()
 
-    private var dataByID: [String: Data] = [:]
-    private var imageByID: [String: UIImage] = [:]
-    private var inFlight: [String: Task<Data, Error>] = [:]
+    private let images = NSCache<NSString, UIImage>()
+
+    init() {
+        images.countLimit = 120
+    }
 
     func cachedImage(_ attachment: IMV2Attachment) -> UIImage? {
-        imageByID[attachment.id]
+        images.object(forKey: attachment.id as NSString)
     }
 
     func data(
@@ -53,14 +52,7 @@ final class IMV2AttachmentCache {
         conversationID: String,
         loader: any IMV2AttachmentLoading
     ) async throws -> Data {
-        if let cached = dataByID[attachment.id] { return cached }
-        if let running = inFlight[attachment.id] { return try await running.value }
-        let task = Task { try await loader.data(for: attachment, conversationID: conversationID) }
-        inFlight[attachment.id] = task
-        defer { inFlight[attachment.id] = nil }
-        let data = try await task.value
-        dataByID[attachment.id] = data
-        return data
+        try await loader.data(for: attachment, conversationID: conversationID)
     }
 
     func image(
@@ -68,12 +60,12 @@ final class IMV2AttachmentCache {
         conversationID: String,
         loader: any IMV2AttachmentLoading
     ) async throws -> UIImage {
-        if let cached = imageByID[attachment.id] { return cached }
+        if let cached = cachedImage(attachment) { return cached }
         let data = try await data(for: attachment, conversationID: conversationID, loader: loader)
         guard let image = UIImage(data: data) else {
             throw IMV2APIError.decodingFailed("The image could not be read.")
         }
-        imageByID[attachment.id] = image
+        images.setObject(image, forKey: attachment.id as NSString)
         return image
     }
 

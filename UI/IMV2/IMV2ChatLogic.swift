@@ -50,7 +50,8 @@ enum IMV2StreamBuilder {
             let newDay = previous.map { !calendar.isDate($0.createdAt, inSameDayAs: message.createdAt) } ?? true
             let isFirstUnread = message.id == firstUnreadID
             var grouped = false
-            if let prev = previous, !newDay, !isFirstUnread {
+            // "Also sent" thread replies carry their own context line: never grouped.
+            if let prev = previous, !newDay, !isFirstUnread, !message.isAlsoSentReply, !prev.isAlsoSentReply {
                 grouped = prev.sender.id == message.sender.id
                     && !prev.isDeleted
                     && !message.isDeleted
@@ -77,6 +78,14 @@ enum IMV2StreamBuilder {
         }
         return date.formatted(.dateTime.weekday(.wide).month(.wide).day())
     }
+}
+
+extension IMV2Message {
+    /// A thread reply also posted to the channel or DM (`also_send`).
+    var isAlsoSentReply: Bool { isThreadReply && alsoSend }
+
+    /// The thread a row belongs to: its root for replies, itself otherwise.
+    var threadRootID: String { rootID ?? id }
 }
 
 // MARK: - Thread Preview Bar
@@ -249,6 +258,137 @@ enum IMV2MentionLogic {
     }
 }
 
+extension IMV2MentionLogic {
+    /// Tokens to highlight for a message's mentions: both "@Display Name" and
+    /// "@handle" (people type either), your own flagged for the amber chip.
+    static func highlightTokens(
+        for mentions: [IMV2Actor],
+        membersByID: [String: IMV2Member],
+        currentMemberID: String?
+    ) -> [IMV2MentionToken] {
+        var tokens: [IMV2MentionToken] = []
+        var seen = Set<String>()
+        for actor in mentions {
+            guard let member = membersByID[actor.id] else { continue }
+            let isYou = actor.id == currentMemberID
+            for name in [member.displayName, member.handle] where !name.isEmpty {
+                let text = "@\(name)"
+                if seen.insert(text.lowercased()).inserted {
+                    tokens.append(IMV2MentionToken(text: text, isYou: isYou))
+                }
+            }
+        }
+        // Longer tokens first so "@Dev Bot" wins over a member called "@Dev".
+        return tokens.sorted { $0.text.count > $1.text.count }
+    }
+}
+
+// MARK: - Also-Sent Thread Replies
+
+enum IMV2AlsoSendLogic {
+    /// "Also sent to #release" or "Also sent to DM" under a reply in its thread.
+    static func threadTag(for message: IMV2Message, conversation: IMV2Conversation?) -> String? {
+        guard message.isAlsoSentReply, !message.isDeleted else { return nil }
+        guard let conversation, conversation.kind == .channel else { return "Also sent to DM" }
+        return "Also sent to #\(conversation.name)"
+    }
+
+    /// "Replied to a thread: <root excerpt>" above an also-sent row in the timeline.
+    static func repliedContext(root: IMV2Message?) -> String {
+        guard let root else { return "Replied to a thread" }
+        if root.isDeleted { return "Replied to a thread: This message was deleted." }
+        let excerpt = IMV2PlainText.preview(root.body, limit: 80)
+        if excerpt.isEmpty, let file = root.attachments.first {
+            return "Replied to a thread: \(file.name)"
+        }
+        return excerpt.isEmpty ? "Replied to a thread" : "Replied to a thread: \(excerpt)"
+    }
+
+    /// "View thread · 3 replies" under an also-sent row.
+    static func viewThreadLabel(replyCount: Int) -> String {
+        switch replyCount {
+        case ...0: "View thread"
+        case 1: "View thread · 1 reply"
+        default: "View thread · \(replyCount) replies"
+        }
+    }
+}
+
+// MARK: - Threads Inbox (Gian Desktop Parity)
+
+/// Why a thread is in your Threads list.
+struct IMV2ThreadInvolvement: OptionSet, Hashable, Sendable {
+    let rawValue: Int
+    static let started = IMV2ThreadInvolvement(rawValue: 1 << 0)
+    static let replied = IMV2ThreadInvolvement(rawValue: 1 << 1)
+    static let followed = IMV2ThreadInvolvement(rawValue: 1 << 2)
+    static let mentioned = IMV2ThreadInvolvement(rawValue: 1 << 3)
+}
+
+struct IMV2ThreadsInboxItem: Identifiable, Equatable {
+    let rootID: String
+    let conversationID: String
+    let root: IMV2Message?
+    /// Up to the three newest live replies, oldest first.
+    let recentReplies: [IMV2Message]
+    let replyCount: Int
+    let involvement: IMV2ThreadInvolvement
+    let unreadCount: Int
+    let lastActivity: Date
+
+    var id: String { rootID }
+}
+
+enum IMV2ThreadsInboxBuilder {
+    /// Threads you started, replied to, follow, or were mentioned in, that
+    /// have replies, newest reply first.
+    static func items(
+        roots: [String: IMV2Message],
+        threadReplies: [String: [IMV2Message]],
+        follows: [String: IMV2ThreadFollow],
+        currentMemberID: String?,
+        threadUnreadCounts: [String: Int]
+    ) -> [IMV2ThreadsInboxItem] {
+        guard let me = currentMemberID else { return [] }
+        let candidateIDs = Set(roots.keys).union(threadReplies.keys).union(follows.keys)
+        var result: [IMV2ThreadsInboxItem] = []
+        for rootID in candidateIDs {
+            let root = roots[rootID]
+            let live = (threadReplies[rootID] ?? [])
+                .filter { !$0.isDeleted && $0.rootID == rootID && $0.id != rootID }
+                .sorted { $0.createdAt < $1.createdAt }
+            let replyCount = max(root?.replyCount ?? 0, live.count)
+            guard replyCount > 0 else { continue }
+
+            var involvement: IMV2ThreadInvolvement = []
+            if root?.sender.id == me { involvement.insert(.started) }
+            if live.contains(where: { $0.sender.id == me }) { involvement.insert(.replied) }
+            if follows[rootID]?.following == true { involvement.insert(.followed) }
+            let mentionsMe = { (msg: IMV2Message) in msg.mentions.contains { $0.id == me } }
+            if (root.map(mentionsMe) ?? false) || live.contains(where: mentionsMe) { involvement.insert(.mentioned) }
+            guard !involvement.isEmpty else { continue }
+
+            guard let conversationID = root?.conversationID ?? live.first?.conversationID ?? follows[rootID]?.conversationID,
+                  !conversationID.isEmpty else { continue }
+            let dates = [live.last?.createdAt, root?.lastReplyAt, root?.createdAt, follows[rootID]?.updatedAt].compactMap { $0 }
+            result.append(IMV2ThreadsInboxItem(
+                rootID: rootID,
+                conversationID: conversationID,
+                root: root,
+                recentReplies: Array(live.suffix(3)),
+                replyCount: replyCount,
+                involvement: involvement,
+                unreadCount: max(0, threadUnreadCounts[rootID] ?? 0),
+                lastActivity: dates.max() ?? .distantPast
+            ))
+        }
+        return result.sorted { lhs, rhs in
+            if lhs.lastActivity != rhs.lastActivity { return lhs.lastActivity > rhs.lastActivity }
+            return lhs.rootID < rhs.rootID
+        }
+    }
+}
+
 // MARK: - Bot "Working…" Indicator
 
 enum IMV2WorkingLogic {
@@ -354,7 +494,9 @@ enum IMV2ActivityBuilder {
         threadMessages: [String: [IMV2Message]],
         currentMemberID: String?,
         readCursors: [String: Int64],
-        threadReadCursors: [String: Int64]
+        threadReadCursors: [String: Int64],
+        threadRoots: [String: IMV2Message] = [:],
+        followedRootIDs: Set<String> = []
     ) -> [IMV2ActivityItem] {
         guard let me = currentMemberID else { return [] }
         var byID: [String: IMV2ActivityItem] = [:]
@@ -366,7 +508,7 @@ enum IMV2ActivityBuilder {
             return msg.seq > (readCursors[msg.conversationID] ?? 0)
         }
 
-        var allMessages: [String: IMV2Message] = [:]
+        var allMessages: [String: IMV2Message] = threadRoots
         for list in mainMessages.values { for msg in list { allMessages[msg.id] = msg } }
         for list in threadMessages.values { for msg in list { allMessages[msg.id] = msg } }
 
@@ -378,10 +520,10 @@ enum IMV2ActivityBuilder {
             byID[item.id] = item
         }
 
-        // Thread replies in threads you started or replied to.
+        // Thread replies in threads you started, replied to, or follow.
         for (rootID, replies) in threadMessages {
             let root = allMessages[rootID]
-            let involved = root?.sender.id == me || replies.contains(where: { $0.sender.id == me })
+            let involved = root?.sender.id == me || replies.contains(where: { $0.sender.id == me }) || followedRootIDs.contains(rootID)
             guard involved else { continue }
             for reply in replies
             where !reply.isDeleted && reply.sender.id != me && reply.deliveryState == .sent
@@ -432,15 +574,19 @@ enum IMV2AttachmentKind {
         if type == "application/json" || ext == "json" { return "JSON" }
         if type == "text/csv" || ext == "csv" { return "CSV" }
         if type.hasPrefix("text/") { return "Plain text" }
-        if type.hasPrefix("image/") { return "Image" }
+        if type.hasPrefix("image/") || imageExtensions.contains(ext) { return "Image" }
         if type.hasPrefix("video/") { return "Video" }
         if type.hasPrefix("audio/") { return "Audio" }
         return ext.isEmpty ? "File" : ext.uppercased()
     }
 
+    /// Image file extensions shown in the image grid even when the server
+    /// sends a generic content type (`application/octet-stream`).
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"]
+
     static func symbol(for attachment: IMV2Attachment) -> String {
         let type = attachment.contentType.lowercased()
-        if type.hasPrefix("image/") { return "photo" }
+        if isImage(attachment) { return "photo" }
         if type.hasPrefix("video/") { return "film" }
         if type.hasPrefix("audio/") { return "waveform" }
         if type.contains("zip") { return "doc.zipper" }
@@ -449,7 +595,9 @@ enum IMV2AttachmentKind {
     }
 
     static func isImage(_ attachment: IMV2Attachment) -> Bool {
-        attachment.contentType.lowercased().hasPrefix("image/")
+        if attachment.contentType.lowercased().hasPrefix("image/") { return true }
+        let ext = (attachment.name as NSString).pathExtension.lowercased()
+        return imageExtensions.contains(ext)
     }
 
     static func detail(for attachment: IMV2Attachment) -> String {

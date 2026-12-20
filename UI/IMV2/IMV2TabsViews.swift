@@ -29,8 +29,40 @@ extension IMV2Store {
             threadMessages: threadMessagesByRoot,
             currentMemberID: currentMemberID,
             readCursors: readCursorByConversation,
-            threadReadCursors: threadReadCursorByRoot
+            threadReadCursors: threadReadCursorByRoot,
+            threadRoots: threadRootsByID,
+            followedRootIDs: Set(threadFollowsByRoot.keys)
         )
+    }
+
+    /// Every known thread root: from timelines (with replies), thread pages and fetches.
+    var knownThreadRoots: [String: IMV2Message] {
+        var roots = threadRootsByID
+        for list in messagesByConversation.values {
+            for message in list where !message.isThreadReply && message.replyCount > 0 && roots[message.id] == nil {
+                roots[message.id] = message
+            }
+        }
+        return roots
+    }
+
+    /// Threads you started, replied to, follow or were mentioned in, newest reply first.
+    var threadsInboxItems: [IMV2ThreadsInboxItem] {
+        IMV2ThreadsInboxBuilder.items(
+            roots: knownThreadRoots,
+            threadReplies: threadMessagesByRoot,
+            follows: threadFollowsByRoot,
+            currentMemberID: currentMemberID,
+            threadUnreadCounts: threadUnreadCountByRoot
+        )
+    }
+
+    /// The workspace name from the server, or a neutral placeholder.
+    var displayWorkspaceName: String {
+        guard let name = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return IMV2Preferences.fallbackWorkspaceName
+        }
+        return name
     }
 
     /// Unread Activity rows (the Activity tab badge).
@@ -38,15 +70,9 @@ extension IMV2Store {
         activityItems.filter(\.isUnread).count
     }
 
-    /// Finds a message in a conversation's stream or any loaded thread.
+    /// Finds a message in a conversation's stream, thread roots, loaded threads or fetches.
     func findMessage(id: String, conversationID: String) -> IMV2Message? {
-        if let found = messagesByConversation[conversationID]?.first(where: { $0.id == id }) {
-            return found
-        }
-        for replies in threadMessagesByRoot.values {
-            if let found = replies.first(where: { $0.id == id }) { return found }
-        }
-        return nil
+        message(id: id, conversationID: conversationID)
     }
 
     /// "#release", a DM peer's name, or "Conversation".
@@ -290,10 +316,11 @@ struct IMV2ActivityView: View {
         case .threadReply: "Reply in thread · \(place)"
         case .reaction: "Reaction in \(place)"
         }
-        let mentionTokens = message.mentions.compactMap { actor -> IMV2MentionToken? in
-            guard let member = store.membersByID[actor.id] else { return nil }
-            return IMV2MentionToken(text: "@\(member.displayName)", isYou: actor.id == store.currentMemberID)
-        }
+        let mentionTokens = IMV2MentionLogic.highlightTokens(
+            for: message.mentions,
+            membersByID: store.membersByID,
+            currentMemberID: store.currentMemberID
+        )
 
         return Button {
             nav.openMessage(conversationID: message.conversationID, messageID: message.id, rootID: message.rootID, in: layoutMode)
@@ -443,7 +470,18 @@ struct IMV2LaterView: View {
                 }
             }
         }
+        // Saved messages older than the loaded timelines come from `GET /v2/message`.
+        .task(id: store.savedItems.map(\.id)) {
+            for item in store.savedItems where store.findMessage(id: item.messageID, conversationID: item.conversationID) == nil {
+                guard !Task.isCancelled else { return }
+                await store.hydrateMessage(conversationID: item.conversationID, messageID: item.messageID)
+            }
+        }
         .accessibilityIdentifier("later.list")
+    }
+
+    private func setDone(_ item: IMV2SavedItem, _ done: Bool) {
+        Task { try? await store.setLaterDone(itemID: item.id, done: done) }
     }
 
     private func savedCard(_ item: IMV2SavedItem) -> some View {
@@ -451,9 +489,10 @@ struct IMV2LaterView: View {
         let sender = message.flatMap { store.membersByID[$0.sender.id] }
         let conv = store.conversationsByID[item.conversationID]
 
-        return Button {
+        let open = {
             nav.openMessage(conversationID: item.conversationID, messageID: item.messageID, rootID: message?.rootID, in: layoutMode)
-        } label: {
+        }
+        return Group {
             VStack(alignment: .leading, spacing: IMV2Space.md) {
                 HStack {
                     Label(store.placeName(for: item.conversationID), systemImage: conv?.kind == .channel ? "number" : "bubble.left.and.bubble.right")
@@ -485,6 +524,27 @@ struct IMV2LaterView: View {
                         .foregroundStyle(IMV2Color.label2)
                         .lineLimit(3)
                         .multilineTextAlignment(.leading)
+                } else {
+                    Text("Loading the saved message…")
+                        .font(.subheadline)
+                        .foregroundStyle(IMV2Color.label3)
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        setDone(item, !item.done)
+                    } label: {
+                        Label(item.done ? "Reopen" : "Mark Done",
+                              systemImage: item.done ? "arrow.uturn.backward.circle" : "checkmark.circle")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(IMV2Color.surface2, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(IMV2Color.label2)
+                    .accessibilityIdentifier(item.done ? "later.reopen.\(item.messageID)" : "later.done.\(item.messageID)")
                 }
             }
             .padding(IMV2Space.margin)
@@ -494,13 +554,22 @@ struct IMV2LaterView: View {
                     .stroke(IMV2Color.hairline2, lineWidth: 0.5)
             )
             .padding(.horizontal, IMV2Space.margin)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: open)
+            .accessibilityAction(named: "Open", open)
         }
-        .buttonStyle(.plain)
         .contextMenu {
+            if item.done {
+                Button("Reopen", systemImage: "arrow.uturn.backward.circle") { setDone(item, false) }
+            } else {
+                Button("Mark Done", systemImage: "checkmark.circle") { setDone(item, true) }
+            }
             Button("Remove from Later", systemImage: "bookmark.slash") {
                 Task { try? await store.setLater(conversationID: item.conversationID, messageID: item.messageID, saved: false) }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("later.card.\(item.messageID)")
     }
 }
 
@@ -737,7 +806,7 @@ struct IMV2YouView: View {
                             Circle()
                                 .fill(IMV2Color.presence)
                                 .frame(width: 8, height: 8)
-                            Text("Active · \(IMV2Preferences.workspaceName)")
+                            Text("Active · \(store.displayWorkspaceName)")
                                 .font(.subheadline)
                                 .foregroundStyle(IMV2Color.label2)
                         }
@@ -814,7 +883,7 @@ struct IMV2YouView: View {
         .background(IMV2Color.background)
         .navigationTitle("You")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Sign out of \(IMV2Preferences.workspaceName)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+        .confirmationDialog("Sign out of \(store.displayWorkspaceName)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) {
                 signingOut = true
                 Task {

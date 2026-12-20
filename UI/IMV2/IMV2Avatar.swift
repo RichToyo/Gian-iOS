@@ -115,9 +115,9 @@ struct IMV2UnreadBadge: View {
     }
 }
 
-/// Workspace logo tile for the RichLogic header.
+/// Workspace logo tile for the Home header.
 struct IMV2WorkspaceMark: View {
-    var name: String = IMV2Preferences.workspaceName
+    var name: String = IMV2Preferences.fallbackWorkspaceName
     var size: CGFloat = 34
     @Environment(\.gianAccent) private var accent
 

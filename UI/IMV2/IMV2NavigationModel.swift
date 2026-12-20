@@ -37,6 +37,7 @@ enum IMV2FocusTarget: Hashable, Codable, Sendable {
 
 enum IMV2CompactRoute: Hashable, Sendable {
     case later
+    case threads
     case conversation(String)
     case thread(conversationID: String, rootID: String)
 }
@@ -59,7 +60,8 @@ enum IMV2ShellMode: Equatable, Sendable {
 
 enum IMV2PanePresentation: Equatable, Sendable {
     case none
-    case dockedInspector
+    /// Unfolded (both orientations): a full-width page pushed inside the
+    /// detail `NavigationStack`, with a Back button. Never a docked sidebar.
     case replaceDetail
     case compactPush
     case compactSheet
@@ -104,6 +106,9 @@ struct IMV2LayoutMetrics: Equatable, Sendable {
         mode == .regularLandscapeRail || mode == .regularPortraitHorizontal
     }
 
+    /// Threads and profiles: pushed on the folded display (profiles as a sheet);
+    /// on the unfolded display always a full-width page in the detail stack,
+    /// whatever the width (physical-Duo feedback: the docked 290 pt pane was too narrow).
     func panePresentation(for topPane: IMV2Pane?, sidebarVisible: Bool) -> IMV2PanePresentation {
         guard let topPane else { return .none }
         switch mode {
@@ -112,14 +117,8 @@ struct IMV2LayoutMetrics: Equatable, Sendable {
             case .thread: return .compactPush
             case .memberProfile: return .compactSheet
             }
-        case .regularLandscapeRail:
-            if sidebarVisible {
-                return effectiveWidth >= threeColumnThreshold ? .dockedInspector : .replaceDetail
-            } else {
-                return effectiveWidth >= twoColumnPaneThreshold ? .dockedInspector : .replaceDetail
-            }
-        case .regularPortraitHorizontal:
-            return effectiveWidth >= twoColumnPaneThreshold ? .dockedInspector : .replaceDetail
+        case .regularLandscapeRail, .regularPortraitHorizontal:
+            return .replaceDetail
         }
     }
 
@@ -203,6 +202,12 @@ struct IMV2DeepLink: Equatable, Sendable {
     }
 }
 
+/// What `IMV2Store` should have selected and loaded.
+struct IMV2StoreTarget: Hashable, Sendable {
+    var conversationID: String?
+    var rootID: String?
+}
+
 // MARK: - Single Source of Truth Navigation Model (Survives Fold/Unfold)
 
 @MainActor
@@ -226,7 +231,13 @@ final class IMV2NavigationModel {
     var focusTarget: IMV2FocusTarget?
 
     /// Home's Later list is open (pushed on the folded display, in the sidebar when unfolded).
-    var showingLater: Bool = false
+    var showingLater: Bool = false {
+        didSet { if showingLater { showingThreads = false } }
+    }
+    /// Home's Threads list is open (like Later).
+    var showingThreads: Bool = false {
+        didSet { if showingThreads { showingLater = false } }
+    }
     /// A message being edited; survives fold/unfold with the composer that owns it.
     var editing: IMV2EditingState?
     /// Threads whose composer has "Also send to #channel" ticked.
@@ -278,6 +289,12 @@ final class IMV2NavigationModel {
         }
     }
 
+    /// The conversation and thread the store should have loaded, observed as
+    /// one value so a jump into another conversation's thread is one change.
+    var storeTarget: IMV2StoreTarget {
+        IMV2StoreTarget(conversationID: selectedConversationID, rootID: selectedConversationID == nil ? nil : activeThreadRootID)
+    }
+
     func openThread(conversationID: String, rootID: String) {
         selectedConversationID = conversationID
         recordRecent(conversationID)
@@ -313,6 +330,34 @@ final class IMV2NavigationModel {
             } else {
                 if paneStack.count >= 3 { paneStack.removeFirst() }
                 paneStack.append(.memberProfile(memberID: memberID))
+            }
+        }
+    }
+
+    /// Mirrors the detail stack after the system popped (Back, swipe): keeps the
+    /// first `count` panes.
+    func truncatePanes(to count: Int) {
+        guard count < paneStack.count else { return }
+        while paneStack.count > max(0, count) {
+            popPane()
+        }
+    }
+
+    /// A tapped push notification: its thread, or its conversation.
+    func openPushRoute(_ route: IMV2PushRoute, in mode: IMV2ShellMode) {
+        tab = .home
+        showingLater = false
+        showingThreads = false
+        if let rootID = route.rootID, !rootID.isEmpty {
+            openThread(conversationID: route.conversationID, rootID: rootID)
+            if let messageID = route.messageID, messageID != rootID {
+                setScrollAnchor(messageID, for: .thread(conversationID: route.conversationID, rootID: rootID))
+            }
+        } else {
+            selectConversation(route.conversationID, in: mode)
+            if let messageID = route.messageID {
+                setScrollAnchor(messageID, for: .conversation(route.conversationID))
+                highlightedMessageID = messageID
             }
         }
     }
@@ -489,6 +534,8 @@ enum IMV2CompactPath {
         var path: [IMV2CompactRoute] = []
         if tab == .home && nav.showingLater {
             path.append(.later)
+        } else if tab == .home && nav.showingThreads {
+            path.append(.threads)
         }
         guard let convID = nav.selectedConversationID else { return path }
         path.append(.conversation(convID))
@@ -502,15 +549,32 @@ enum IMV2CompactPath {
     @MainActor
     static func apply(_ newPath: [IMV2CompactRoute], to nav: IMV2NavigationModel, tab: IMV2Tab) {
         let startsWithLater = newPath.first == .later
+        let startsWithThreads = newPath.first == .threads
         if tab == .home {
             nav.showingLater = startsWithLater
+            nav.showingThreads = startsWithThreads
         }
-        let rest = startsWithLater ? Array(newPath.dropFirst()) : newPath
+        let rest = (startsWithLater || startsWithThreads) ? Array(newPath.dropFirst()) : newPath
         if rest.isEmpty {
             nav.returnHomeCompact()
         } else if rest.count == 1, case .conversation(let convID) = rest[0] {
             nav.selectedConversationID = convID
             nav.closeAllPanes()
+        }
+    }
+}
+
+// MARK: - Unfolded Detail Path
+
+/// Maps the pane stack to the unfolded detail `NavigationStack`: every pane
+/// is a full-width page above the conversation.
+enum IMV2DetailPath {
+    static func routes(for paneStack: [IMV2Pane], conversationID: String) -> [IMV2DetailRoute] {
+        paneStack.map { pane in
+            switch pane {
+            case .thread(let rootID): .thread(conversationID: conversationID, rootID: rootID)
+            case .memberProfile(let memberID): .memberProfile(memberID)
+            }
         }
     }
 }

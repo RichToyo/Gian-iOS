@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import GianCore
 
 /// A message being edited in place of the composer's draft.
@@ -7,6 +8,40 @@ struct IMV2EditingState: Equatable, Sendable {
     let rootID: String?
     let messageID: String
     var text: String
+}
+
+/// A file picked in the composer: uploaded right away, sent with the message.
+struct IMV2PendingAttachment: Identifiable, Equatable {
+    enum State: Equatable {
+        case uploading
+        case uploaded(IMV2Attachment)
+        case failed
+    }
+
+    let id = UUID()
+    let filename: String
+    let mime: String
+    let thumbnail: Image?
+    var state: State = .uploading
+
+    var uploaded: IMV2Attachment? {
+        if case .uploaded(let attachment) = state { return attachment }
+        return nil
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.state == rhs.state
+    }
+}
+
+enum IMV2ComposerRules {
+    /// Send is possible with text or uploaded files, never while one is uploading.
+    static func canSend(body: String, attachments: [IMV2PendingAttachment], isEditing: Bool) -> Bool {
+        let hasText = !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if isEditing { return hasText }
+        if attachments.contains(where: { $0.state == .uploading }) { return false }
+        return hasText || attachments.contains { $0.uploaded != nil }
+    }
 }
 
 /// The composer of a channel, DM or thread, bound to `IMV2Store`:
@@ -31,6 +66,9 @@ struct IMV2ChatComposer: View {
     @State private var isSending = false
     @State private var showingEmoji = false
     @State private var errorText: String?
+    @State private var attachments: [IMV2PendingAttachment] = []
+    @State private var photoSelection: [PhotosPickerItem] = []
+    @State private var showingFileImporter = false
 
     private var key: IMV2DraftKey { IMV2DraftKey(conversationID: conversationID, rootID: rootID) }
 
@@ -110,17 +148,42 @@ struct IMV2ChatComposer: View {
                     .padding(.horizontal, IMV2Space.sm)
             }
 
+            if !attachments.isEmpty && !isEditing {
+                IMV2PendingAttachmentsRow(attachments: attachments) { removed in
+                    attachments.removeAll { $0.id == removed.id }
+                }
+            }
+
             IMV2ComposerBar(
                 text: text,
                 placeholder: isEditing ? "Edit message" : placeholder,
                 isSending: isSending,
                 isEditing: isEditing,
+                canSend: IMV2ComposerRules.canSend(body: text.wrappedValue, attachments: attachments, isEditing: isEditing),
                 isFocused: $focused,
+                photoSelection: $photoSelection,
+                onPickFiles: { showingFileImporter = true },
                 onMention: insertMentionTrigger,
                 onEmoji: { showingEmoji = true },
                 onCodeBlock: insertCodeBlock,
                 onSend: send
             )
+        }
+        .task(id: photoSelection) {
+            let selection = photoSelection
+            guard !selection.isEmpty else { return }
+            photoSelection = []
+            for (input, thumbnail) in await AttachmentPickerButton.load(photos: selection) {
+                upload(input, thumbnail: thumbnail)
+            }
+        }
+        .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            for url in urls.prefix(10) {
+                if let picked = AttachmentPickerButton.load(fileURL: url) {
+                    upload(picked.0, thumbnail: picked.1)
+                }
+            }
         }
         .animation(.snappy(duration: 0.18), value: mentionCandidates.map(\.id))
         .task(id: key) {
@@ -174,9 +237,33 @@ struct IMV2ChatComposer: View {
         focused = true
     }
 
+    private func upload(_ input: AttachmentDraftInput, thumbnail: Image?) {
+        let pending = IMV2PendingAttachment(filename: input.filename, mime: input.mime, thumbnail: thumbnail)
+        attachments.append(pending)
+        let conversationID = conversationID
+        Task {
+            do {
+                let uploaded = try await store.uploadAttachment(
+                    conversationID: conversationID,
+                    filename: input.filename,
+                    contentType: input.mime,
+                    data: input.bytes
+                )
+                if let idx = attachments.firstIndex(where: { $0.id == pending.id }) {
+                    attachments[idx].state = .uploaded(uploaded)
+                }
+            } catch {
+                if let idx = attachments.firstIndex(where: { $0.id == pending.id }) {
+                    attachments[idx].state = .failed
+                }
+                errorText = "Couldn't upload \(input.filename)."
+            }
+        }
+    }
+
     private func send() {
         let body = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, !isSending else { return }
+        guard IMV2ComposerRules.canSend(body: body, attachments: attachments, isEditing: isEditing), !isSending else { return }
         errorText = nil
 
         if isEditing, let editing = nav.editing {
@@ -195,10 +282,16 @@ struct IMV2ChatComposer: View {
 
         let mentions = IMV2MentionLogic.resolveMentions(in: body, members: store.members)
         let alsoSendOn = rootID != nil && alsoSend.wrappedValue
+        let files = attachments.compactMap(\.uploaded)
         draft = ""
+        attachments = []
         isSending = true
         let conversationID = conversationID
         let rootID = rootID
+        // "Also send" is per message: untick it once this reply is on its way.
+        if let rootID {
+            nav.alsoSendRootIDs.remove(rootID)
+        }
         Task {
             defer { isSending = false }
             await store.setDraft(conversationID: conversationID, rootID: rootID, body: "")
@@ -208,7 +301,8 @@ struct IMV2ChatComposer: View {
                     body: body,
                     rootID: rootID,
                     alsoSend: alsoSendOn,
-                    mentions: mentions
+                    mentions: mentions,
+                    attachments: files
                 )
             } catch {
                 // The failed message stays in the stream with "Not sent · Retry".
@@ -257,7 +351,10 @@ struct IMV2ComposerBar: View {
     let placeholder: String
     let isSending: Bool
     var isEditing: Bool = false
+    var canSend: Bool = false
     var isFocused: FocusState<Bool>.Binding
+    @Binding var photoSelection: [PhotosPickerItem]
+    var onPickFiles: () -> Void
     var onMention: () -> Void
     var onEmoji: () -> Void
     var onCodeBlock: () -> Void
@@ -266,12 +363,21 @@ struct IMV2ComposerBar: View {
     @Environment(\.gianAccent) private var accent
 
     private var hasDraft: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        canSend || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: IMV2Space.md) {
             Menu {
+                if !isEditing {
+                    PhotosPicker(selection: $photoSelection, maxSelectionCount: 10, matching: .images, photoLibrary: .shared()) {
+                        Label("Photo Library", systemImage: "photo.on.rectangle")
+                    }
+                    .accessibilityIdentifier("composer.attachPhoto")
+                    Button("Files", systemImage: "folder", action: onPickFiles)
+                        .accessibilityIdentifier("composer.attachFile")
+                    Divider()
+                }
                 Button("Mention a Bot or Person", systemImage: "at", action: onMention)
                 Button("Insert Emoji", systemImage: "face.smiling", action: onEmoji)
                 Button("Insert Code Block", systemImage: "chevron.left.forwardslash.chevron.right", action: onCodeBlock)
@@ -324,7 +430,7 @@ struct IMV2ComposerBar: View {
                         .background(IMV2Color.accent(for: accent), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isSending)
+                .disabled(isSending || !canSend)
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityLabel(isEditing ? "Save edit" : "Send message")
                 .accessibilityIdentifier("composer.send")
@@ -336,5 +442,72 @@ struct IMV2ComposerBar: View {
         .background(IMV2Color.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(IMV2Color.hairline2, lineWidth: 0.5))
         .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
+    }
+}
+
+// MARK: - Pending Attachments
+
+/// Picked files above the field: thumbnail or icon, name, upload state, remove.
+struct IMV2PendingAttachmentsRow: View {
+    let attachments: [IMV2PendingAttachment]
+    var onRemove: (IMV2PendingAttachment) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: IMV2Space.md) {
+                ForEach(attachments) { item in
+                    chip(item)
+                }
+            }
+            .padding(.horizontal, IMV2Space.sm)
+        }
+        .accessibilityIdentifier("composer.attachments")
+    }
+
+    private func chip(_ item: IMV2PendingAttachment) -> some View {
+        HStack(spacing: 8) {
+            Group {
+                if let thumbnail = item.thumbnail {
+                    thumbnail.resizable().aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: item.mime.hasPrefix("image/") ? "photo" : "doc")
+                        .foregroundStyle(IMV2Color.label2)
+                }
+            }
+            .frame(width: 32, height: 32)
+            .background(IMV2Color.surface2)
+            .clipShape(RoundedRectangle(cornerRadius: IMV2Radius.small, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.filename)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(IMV2Color.label)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Group {
+                    switch item.state {
+                    case .uploading: Text("Uploading…")
+                    case .uploaded: Text("Ready")
+                    case .failed: Text("Upload failed").foregroundStyle(IMV2Color.badge)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(IMV2Color.label3)
+            }
+            .frame(maxWidth: 140, alignment: .leading)
+
+            Button {
+                onRemove(item)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(IMV2Color.label3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(item.filename)")
+        }
+        .padding(6)
+        .background(IMV2Color.surface, in: RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous).stroke(IMV2Color.hairline2, lineWidth: 0.5))
+        .accessibilityElement(children: .combine)
     }
 }

@@ -23,7 +23,8 @@ struct IMV2RowActionsFactory {
         let editRoot = threadRootID
         return IMV2MessageActions(
             onTapSender: { nav.openMemberProfile($0, in: layoutMode) },
-            onOpenThread: opensThread ? { nav.openThread(conversationID: message.conversationID, rootID: message.id) } : nil,
+            // Replies (also-sent rows) open their root's thread; roots their own.
+            onOpenThread: opensThread ? { nav.openThread(conversationID: message.conversationID, rootID: message.rootID ?? message.id) } : nil,
             onToggleReaction: { emoji in
                 Task { try? await store.toggleReaction(conversationID: message.conversationID, messageID: message.id, emoji: emoji) }
             },
@@ -108,6 +109,9 @@ struct IMV2ConversationView: View {
     @State private var reactionTarget: IMV2Message?
     @State private var deleteTarget: IMV2Message?
     @State private var highlightedID: String?
+    /// A saved anchor or highlight waiting for its message to load.
+    @State private var pendingAnchorID: String?
+    @State private var pendingHighlightID: String?
 
     private static let bottomID = "conversation.bottom"
 
@@ -183,6 +187,9 @@ struct IMV2ConversationView: View {
                     scrollID = nil
                     withAnimation(.snappy) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                 }
+                .onChange(of: messages.count) { _, _ in
+                    applyPendingAnchorAndHighlight()
+                }
             }
 
             IMV2WorkingIndicatorBar(store: store, indicators: workingIndicators)
@@ -228,16 +235,24 @@ struct IMV2ConversationView: View {
         }
         .task(id: conversationID) {
             readMarker.reset()
-            openedReadCursor = store.readCursorByConversation[conversationID] ?? conversation?.lastReadSeq ?? 0
-            if let saved = nav.scrollAnchor(for: .conversation(conversationID)) {
-                scrollID = saved
-            }
-            if let target = nav.highlightedMessageID, messages.contains(where: { $0.id == target }) {
-                highlightedID = target
-                nav.highlightedMessageID = nil
-                try? await Task.sleep(for: .seconds(2))
-                withAnimation(.easeOut(duration: 0.6)) { highlightedID = nil }
-            }
+            openedReadCursor = nil
+            captureReadCursorIfSynced()
+            pendingAnchorID = nav.scrollAnchor(for: .conversation(conversationID))
+            pendingHighlightID = nav.highlightedMessageID
+            nav.highlightedMessageID = nil
+            applyPendingAnchorAndHighlight()
+        }
+        // The "New" line uses the server's cursor, so it is placed only after
+        // the fetch (a cached 0 would put it above message #1).
+        .onChange(of: store.syncedReadCursorConversations.contains(conversationID)) { _, _ in
+            captureReadCursorIfSynced()
+        }
+        .onChange(of: nav.highlightedMessageID) { _, target in
+            guard let target else { return }
+            pendingHighlightID = target
+            pendingAnchorID = nav.scrollAnchor(for: .conversation(conversationID)) ?? target
+            nav.highlightedMessageID = nil
+            applyPendingAnchorAndHighlight()
         }
         .sheet(item: $reactionTarget) { message in
             IMV2EmojiPicker(title: "Add Reaction") { emoji in
@@ -315,6 +330,9 @@ struct IMV2ConversationView: View {
 
         ForEach(items) { item in
             let message = item.message
+            let alsoSentRoot = message.isAlsoSentReply
+                ? store.threadRoot(conversationID: conversationID, rootID: message.threadRootID)
+                : nil
             VStack(alignment: .leading, spacing: 0) {
                 if item.showsDayHeader {
                     IMV2DayDivider(label: IMV2StreamBuilder.dayLabel(for: message.createdAt, now: now))
@@ -337,12 +355,19 @@ struct IMV2ConversationView: View {
                     ),
                     isSaved: store.savedItems.contains { $0.messageID == message.id && !$0.done },
                     showsAlsoSentContext: true,
+                    alsoSentRoot: alsoSentRoot,
                     isHighlighted: highlightedID == message.id,
-                    actions: factory.actions(for: message, opensThread: !message.isThreadReply && !message.isDeleted)
+                    opensThreadOnTap: true,
+                    actions: factory.actions(for: message, opensThread: !message.isDeleted)
                 )
             }
             .id(message.id)
             .onAppear { noteSeen(message) }
+            .task(id: message.isAlsoSentReply && alsoSentRoot == nil ? message.id : "") {
+                // An also-sent reply to an older thread: fetch its root for the excerpt.
+                guard message.isAlsoSentReply, alsoSentRoot == nil else { return }
+                _ = await store.threadRootMessage(conversationID: conversationID, rootID: message.threadRootID)
+            }
         }
     }
 
@@ -387,7 +412,34 @@ struct IMV2ConversationView: View {
         .padding(.top, IMV2Space.emptyRhythm)
     }
 
-    // MARK: Read Cursor
+    // MARK: Read Cursor, Anchor & Highlight
+
+    private func captureReadCursorIfSynced() {
+        guard openedReadCursor == nil, store.syncedReadCursorConversations.contains(conversationID) else { return }
+        openedReadCursor = store.readCursorByConversation[conversationID] ?? conversation?.lastReadSeq ?? 0
+    }
+
+    /// Scrolls to the saved anchor and flashes the highlight once their
+    /// message is in the stream (it may arrive after an async load).
+    private func applyPendingAnchorAndHighlight() {
+        if let anchor = pendingAnchorID, messages.contains(where: { $0.id == anchor }) {
+            scrollID = anchor
+            pendingAnchorID = nil
+        }
+        if let target = pendingHighlightID, messages.contains(where: { $0.id == target }) {
+            pendingHighlightID = nil
+            highlightedID = target
+            if scrollID != target, pendingAnchorID == nil, nav.scrollAnchor(for: .conversation(conversationID)) == nil {
+                scrollID = target
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                withAnimation(.easeOut(duration: 0.6)) {
+                    if highlightedID == target { highlightedID = nil }
+                }
+            }
+        }
+    }
 
     private func noteSeen(_ message: IMV2Message) {
         guard message.deliveryState == .sent, message.seq > 0 else { return }
@@ -450,7 +502,7 @@ struct IMV2NewMessagesDivider: View {
     }
 }
 
-// MARK: - Thread View (Docked Pane or Pushed Screen)
+// MARK: - Thread View (Full-Width Page)
 
 /// A thread: the parent message with its full date, "N replies", the replies,
 /// the bot "working…" line, "Also send to #channel" and the reply composer.
@@ -460,7 +512,6 @@ struct IMV2ThreadView: View {
     @Bindable var nav: IMV2NavigationModel
     let conversationID: String
     let rootID: String
-    let isDockedInspector: Bool
 
     @Environment(\.imv2ReferenceDate) private var referenceDate
 
@@ -469,14 +520,18 @@ struct IMV2ThreadView: View {
     @State private var readMarker = IMV2ReadMarker()
     @State private var reactionTarget: IMV2Message?
     @State private var deleteTarget: IMV2Message?
+    @State private var rootLookupFinished = false
+    @State private var pendingAnchorID: String?
 
     private static let bottomID = "thread.bottom"
 
     private var conversation: IMV2Conversation? { store.conversationsByID[conversationID] }
     private var now: Date { referenceDate ?? Date() }
 
+    /// The root from the timeline, the thread page, or `GET /v2/message`
+    /// (deep links and older threads), so it never spins forever.
     private var parentMessage: IMV2Message? {
-        store.messagesByConversation[conversationID]?.first(where: { $0.id == rootID })
+        store.threadRoot(conversationID: conversationID, rootID: rootID)
     }
 
     private var replies: [IMV2Message] {
@@ -514,11 +569,6 @@ struct IMV2ThreadView: View {
             onDelete: { deleteTarget = $0 }
         )
         VStack(spacing: 0) {
-            if isDockedInspector {
-                dockedHeader
-                Rectangle().fill(IMV2Color.hairline).frame(height: 0.5)
-            }
-
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -532,6 +582,13 @@ struct IMV2ThreadView: View {
                                 actions: factory.actions(for: parent, opensThread: false)
                             )
                             .id(parent.id)
+                        } else if rootLookupFinished {
+                            Label("The first message of this thread isn't available.", systemImage: "exclamationmark.bubble")
+                                .font(.subheadline)
+                                .foregroundStyle(IMV2Color.label3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(IMV2Space.margin)
+                                .accessibilityIdentifier("thread.rootUnavailable")
                         } else {
                             ProgressView()
                                 .frame(maxWidth: .infinity)
@@ -556,6 +613,7 @@ struct IMV2ThreadView: View {
                                     isGrouped: item.isGrouped,
                                     timestampStyle: .dayAndTime,
                                     isSaved: store.savedItems.contains { $0.messageID == item.message.id && !$0.done },
+                                    threadTag: IMV2AlsoSendLogic.threadTag(for: item.message, conversation: conversation),
                                     actions: factory.actions(for: item.message, opensThread: false)
                                 )
                             }
@@ -582,6 +640,9 @@ struct IMV2ThreadView: View {
                     scrollID = nil
                     withAnimation(.snappy) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                 }
+                .onChange(of: replies.count) { _, _ in
+                    applyPendingAnchor()
+                }
             }
 
             IMV2WorkingIndicatorBar(store: store, indicators: workingIndicators)
@@ -601,34 +662,40 @@ struct IMV2ThreadView: View {
         .background(IMV2Color.background)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !isDockedInspector {
-                ScreenTitleItem(leading: true) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Thread")
-                            .font(.headline.bold())
-                            .foregroundStyle(IMV2Color.label)
-                        Text(placeLabel)
-                            .font(.caption)
-                            .foregroundStyle(IMV2Color.label3)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 5)
-                    .gianGlassSurface(in: Capsule())
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("thread.title")
+            ScreenTitleItem(leading: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Thread")
+                        .font(.headline.bold())
+                        .foregroundStyle(IMV2Color.label)
+                    Text(placeLabel)
+                        .font(.caption)
+                        .foregroundStyle(IMV2Color.label3)
+                        .lineLimit(1)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    threadMenu
-                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .gianGlassSurface(in: Capsule())
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("thread.title")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                threadMenu
             }
         }
         .task(id: rootID) {
             readMarker.reset()
-            openedReadCursor = store.threadReadCursorByRoot[rootID] ?? 0
-            if let saved = nav.scrollAnchor(for: .thread(conversationID: conversationID, rootID: rootID)) {
-                scrollID = saved
+            openedReadCursor = nil
+            rootLookupFinished = false
+            captureReadCursorIfSynced()
+            pendingAnchorID = nav.scrollAnchor(for: .thread(conversationID: conversationID, rootID: rootID))
+            applyPendingAnchor()
+            if parentMessage == nil {
+                _ = await store.threadRootMessage(conversationID: conversationID, rootID: rootID)
             }
+            rootLookupFinished = true
+        }
+        .onChange(of: store.syncedThreadReadCursorRoots.contains(rootID)) { _, _ in
+            captureReadCursorIfSynced()
         }
         .sheet(item: $reactionTarget) { message in
             IMV2EmojiPicker(title: "Add Reaction") { emoji in
@@ -672,6 +739,10 @@ struct IMV2ThreadView: View {
             Button("Mark Thread as Read", systemImage: "checkmark.circle") {
                 Task { await markThreadRead() }
             }
+            let following = store.isFollowingThread(rootID: rootID)
+            Button(following ? "Unfollow Thread" : "Follow Thread", systemImage: following ? "bell.slash" : "bell") {
+                Task { try? await store.setThreadFollow(conversationID: conversationID, rootID: rootID, following: !following) }
+            }
             Button("Copy Link", systemImage: "link") {
                 UIPasteboard.general.string = "gian://im/c/\(conversationID)?root=\(rootID)"
             }
@@ -679,35 +750,15 @@ struct IMV2ThreadView: View {
         .accessibilityLabel("Thread options")
     }
 
-    private var dockedHeader: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Thread")
-                    .font(.headline.bold())
-                    .foregroundStyle(IMV2Color.label)
-                Text(placeLabel)
-                    .font(.footnote)
-                    .foregroundStyle(IMV2Color.label3)
-            }
-            Spacer()
-            threadMenu
-                .labelStyle(.iconOnly)
-                .foregroundStyle(IMV2Color.label2)
-                .frame(width: 32, height: 32)
-            Button {
-                nav.popPane()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(IMV2Color.label2)
-                    .frame(width: 32, height: 32)
-                    .gianGlassSurface(in: Circle(), interactive: true)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close thread")
-        }
-        .padding(.horizontal, IMV2Space.margin)
-        .padding(.vertical, 10)
+    private func captureReadCursorIfSynced() {
+        guard openedReadCursor == nil, store.syncedThreadReadCursorRoots.contains(rootID) else { return }
+        openedReadCursor = store.threadReadCursorByRoot[rootID] ?? 0
+    }
+
+    private func applyPendingAnchor() {
+        guard let anchor = pendingAnchorID, replies.contains(where: { $0.id == anchor }) else { return }
+        scrollID = anchor
+        pendingAnchorID = nil
     }
 
     private func noteSeen(_ message: IMV2Message) {

@@ -12,9 +12,9 @@ final class IMV2M1Tests: XCTestCase {
     // MARK: - Enrollment QR & URL Parsing
 
     func testEnrollmentQRParserSupportsJSONPayloads() {
-        let raw = #"{"server_url":"https://im.richlogic.example","enrollment_code":"INV-9988"}"#
+        let raw = #"{"server_url":"https://im.harborlabs.example","enrollment_code":"INV-9988"}"#
         let parsed = IMV2EnrollmentQRParser.parse(raw)
-        XCTAssertEqual(parsed?.serverURLString, "https://im.richlogic.example")
+        XCTAssertEqual(parsed?.serverURLString, "https://im.harborlabs.example")
         XCTAssertEqual(parsed?.inviteCode, "INV-9988")
     }
 
@@ -38,8 +38,8 @@ final class IMV2M1Tests: XCTestCase {
     }
 
     func testServerURLNormalizationPrependsHTTPSAndStripsQuery() {
-        let url = IMV2EnrollmentQRParser.normalizeServerURL("im.richlogic.example/")
-        XCTAssertEqual(url?.absoluteString, "https://im.richlogic.example")
+        let url = IMV2EnrollmentQRParser.normalizeServerURL("im.harborlabs.example/")
+        XCTAssertEqual(url?.absoluteString, "https://im.harborlabs.example")
 
         let http = IMV2EnrollmentQRParser.normalizeServerURL("http://127.0.0.1:8080/api?foo=bar")
         XCTAssertEqual(http?.absoluteString, "http://127.0.0.1:8080/api")
@@ -63,7 +63,7 @@ final class IMV2M1Tests: XCTestCase {
         XCTAssertEqual(layout.panePresentation(for: .memberProfile(memberID: "b1"), sidebarVisible: false), .compactSheet)
     }
 
-    func testInnerLandscapeLayoutDocksThreeColumnsWithVerticalRail() {
+    func testInnerLandscapeLayoutUsesVerticalRailAndFullWidthThreadPage() {
         let layout = IMV2LayoutMetrics.resolve(
             windowSize: CGSize(width: 951, height: 669),
             trailingSafeAreaInset: 84,
@@ -74,10 +74,12 @@ final class IMV2M1Tests: XCTestCase {
         XCTAssertTrue(layout.usesLeadingTitles)
         XCTAssertEqual(layout.effectiveWidth, 867, accuracy: 0.5)
         XCTAssertTrue(layout.canDockThreeColumns)
-        XCTAssertEqual(layout.panePresentation(for: .thread(rootID: "r1"), sidebarVisible: true), .dockedInspector)
+        // Threads are a full-width detail page with a Back button, never a 290pt inspector.
+        XCTAssertEqual(layout.panePresentation(for: .thread(rootID: "r1"), sidebarVisible: true), .replaceDetail)
+        XCTAssertEqual(layout.panePresentation(for: .thread(rootID: "r1"), sidebarVisible: false), .replaceDetail)
     }
 
-    func testInnerPortraitLayoutUsesHorizontalBarsAndDocksThreadBesideConversation() {
+    func testInnerPortraitLayoutUsesHorizontalBarsAndFullWidthThreadPage() {
         let layout = IMV2LayoutMetrics.resolve(
             windowSize: CGSize(width: 669, height: 951),
             trailingSafeAreaInset: 0,
@@ -88,7 +90,8 @@ final class IMV2M1Tests: XCTestCase {
         XCTAssertTrue(layout.usesLeadingTitles)
         XCTAssertEqual(layout.effectiveWidth, 669, accuracy: 0.5)
         XCTAssertTrue(layout.canDockConversationAndPane)
-        XCTAssertEqual(layout.panePresentation(for: .thread(rootID: "r1"), sidebarVisible: false), .dockedInspector)
+        XCTAssertEqual(layout.panePresentation(for: .thread(rootID: "r1"), sidebarVisible: false), .replaceDetail)
+        XCTAssertEqual(layout.panePresentation(for: .thread(rootID: "r1"), sidebarVisible: true), .replaceDetail)
     }
 
     func testAccessibilityDynamicTypeReplacesDetailInsteadOfClippingColumns() {

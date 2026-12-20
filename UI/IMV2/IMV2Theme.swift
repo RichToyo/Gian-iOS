@@ -132,5 +132,6 @@ enum IMV2Preferences {
     static let accentStorageKey = "gian.imv2.accent"
     static let appearanceStorageKey = "gian.appearance"
     static let defaultAccent: GianAccent = .ember
-    static let workspaceName = "RichLogic"
+    /// Shown until `GET /v1/me` has told us the workspace's name.
+    static let fallbackWorkspaceName = "Workspace"
 }

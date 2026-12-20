@@ -2,13 +2,16 @@ import XCTest
 
 /// UI tests verifying Gian iOS v2 M1 on iPhone Duo:
 /// - Enrollment screen renders server URL, invite code, and QR scan controls
-/// - Slack Home renders RichLogic header, quick cards, collapsible sections, compose FAB
+/// - Slack Home renders the workspace header, quick cards, collapsible sections, compose FAB
 /// - Opening a channel & drafting preserves text across navigation
 /// and M2 (full chat), on the folded outer display:
 /// - Thread preview bar opens the thread with "Also send to channel"
 /// - @mention picker inserts a bot
 /// - Lightbox opens and closes; Activity filters and opens a mention
 /// - DMs, Search and You (appearance, sign-out back to enrollment)
+/// and the PR #1 audit fixes + M3:
+/// - Threads list, also-sent rows, tapping a row opens its thread
+/// - Later Mark Done / Reopen, push taps (injected payloads) open the thread
 @MainActor
 final class IMV2DuoUITests: XCTestCase {
 
@@ -35,9 +38,9 @@ final class IMV2DuoUITests: XCTestCase {
         app.launchArguments += ["-imv2Preview", "-imv2PreviewScreen", "home", "-gian.appearance", "Light"]
         app.launch()
 
-        XCTAssertTrue(app.staticTexts["RichLogic"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Harbor Labs"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["home.quickCard.threads"].exists)
-        XCTAssertTrue(app.buttons["home.quickCard.saved"].exists)
+        XCTAssertTrue(app.buttons["home.quickCard.later"].exists, "M2 replaced Home's Saved card with Later")
         XCTAssertTrue(app.buttons["home.composeFAB"].exists)
 
         let releaseRow = app.buttons["home.channel.release"]
@@ -166,5 +169,93 @@ final class IMV2DuoUITests: XCTestCase {
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
         XCTAssertTrue(app.staticTexts["Sign in to Gian"].waitForExistence(timeout: 10))
+    }
+
+    // MARK: - Audit fixes + M3
+
+    private func scrollUntilHittable(_ target: XCUIElement, in container: XCUIElement, up: Bool = false) {
+        var swipes = 0
+        while (!target.exists || !target.isHittable) && swipes < 6 {
+            if up { container.swipeUp() } else { container.swipeDown() }
+            swipes += 1
+        }
+    }
+
+    @MainActor
+    func testHomeThreadsCardOpensThreadsListAndAThread() throws {
+        let app = launch("home")
+        let card = app.buttons["home.quickCard.threads"]
+        XCTAssertTrue(card.waitForExistence(timeout: 15))
+        card.tap()
+
+        XCTAssertTrue(element(app, "threads.list").waitForExistence(timeout: 10))
+        for root in ["msg_rel_04", "msg_bld_02", "msg_gen_01"] {
+            XCTAssertTrue(element(app, "threads.row.\(root)").waitForExistence(timeout: 5), root)
+        }
+        element(app, "threads.row.msg_bld_02").tap()
+        XCTAssertTrue(element(app, "thread.stream").waitForExistence(timeout: 10))
+        XCTAssertTrue(element(app, "message.msg_bld_th_01").waitForExistence(timeout: 5))
+        XCTAssertTrue(element(app, "message.alsoSentTag.msg_bld_th_02").waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testAlsoSentRowShowsThreadContextAndOpensRootThread() throws {
+        let app = launch("channel")
+        let stream = element(app, "conversation.stream")
+        XCTAssertTrue(stream.waitForExistence(timeout: 15))
+        let context = element(app, "message.repliedTo.msg_rel_th_03")
+        XCTAssertTrue(context.waitForExistence(timeout: 5))
+        XCTAssertTrue(context.label.contains("Replied to a thread"), context.label)
+        XCTAssertFalse(element(app, "message.msg_rel_th_01").exists, "Plain replies stay in the thread")
+
+        let viewThread = element(app, "thread.view.msg_rel_th_03")
+        XCTAssertTrue(viewThread.exists)
+        XCTAssertTrue(viewThread.label.contains("3 replies"), viewThread.label)
+        scrollUntilHittable(viewThread, in: stream, up: true)
+        viewThread.tap()
+
+        XCTAssertTrue(element(app, "thread.stream").waitForExistence(timeout: 10))
+        let tag = element(app, "message.alsoSentTag.msg_rel_th_03")
+        XCTAssertTrue(tag.waitForExistence(timeout: 5))
+        XCTAssertTrue(tag.label.contains("Also sent to #release"), tag.label)
+    }
+
+    @MainActor
+    func testTappingAMessageStartsItsThread() throws {
+        let app = launch("channel")
+        let stream = element(app, "conversation.stream")
+        XCTAssertTrue(stream.waitForExistence(timeout: 15))
+        let row = element(app, "message.msg_rel_05b")
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        scrollUntilHittable(row, in: stream)
+        row.tap()
+        XCTAssertTrue(element(app, "thread.stream").waitForExistence(timeout: 10))
+        XCTAssertTrue(element(app, "composer.field").waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testLaterMarkDoneAndReopen() throws {
+        let app = launch("later")
+        let done = element(app, "later.done.msg_rel_06")
+        XCTAssertTrue(done.waitForExistence(timeout: 15))
+        done.tap()
+        XCTAssertFalse(element(app, "later.card.msg_rel_06").waitForExistence(timeout: 2), "Done items leave In progress")
+
+        app.buttons["Completed"].tap()
+        let reopen = element(app, "later.reopen.msg_rel_06")
+        XCTAssertTrue(reopen.waitForExistence(timeout: 5))
+        reopen.tap()
+        app.buttons["In progress"].tap()
+        XCTAssertTrue(element(app, "later.done.msg_rel_06").waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testInjectedPushTapOpensTheThread() throws {
+        let app = XCUIApplication()
+        let payload = #"{"aps":{"alert":{"title":"Dev Bot","body":"Done."}},"gian":{"conversation_id":"conv_ch_build","root_id":"msg_bld_02","message_id":"msg_bld_th_02","sender_id":"bot_dev"}}"#
+        app.launchArguments += ["-imv2Preview", "-imv2PreviewScreen", "home", "-gian.appearance", "Light", "-imv2InjectPush", payload]
+        app.launch()
+        XCTAssertTrue(element(app, "thread.stream").waitForExistence(timeout: 15))
+        XCTAssertTrue(element(app, "message.msg_bld_th_02").waitForExistence(timeout: 5))
     }
 }

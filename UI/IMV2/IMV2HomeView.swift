@@ -2,8 +2,8 @@ import SwiftUI
 import GianCore
 
 /// Pure IM Slack-style Home view:
-/// - RichLogic workspace header on a soft ember/cocoa wash
-/// - Horizontal quick cards (Threads, Saved, Drafts)
+/// - Workspace header (name from `GET /v1/me`) on a soft ember/cocoa wash
+/// - Horizontal quick cards (Threads, Later, Drafts)
 /// - Collapsible Channels & Direct Messages sections
 /// - Floating + compose FAB
 /// - Zero admin UI, zero Hosts strip, zero colored Host badges.
@@ -18,17 +18,15 @@ struct IMV2HomeView: View {
     @State private var channelsExpanded = true
     @State private var dmsExpanded = true
 
-    private var activeThreadCount: Int {
-        let unreadThreads = store.threadUnreadCountByRoot.values.filter { $0 > 0 }.count
-        if unreadThreads > 0 { return unreadThreads }
-        return store.threadMessagesByRoot.count
+    private var threadsInbox: [IMV2ThreadsInboxItem] {
+        store.threadsInboxItems
     }
 
     private var activeThreadSubtitle: String {
-        let unreadThreads = store.threadUnreadCountByRoot.values.filter { $0 > 0 }.count
+        let items = threadsInbox
+        let unreadThreads = items.filter { $0.unreadCount > 0 }.count
         if unreadThreads > 0 { return "\(unreadThreads) new" }
-        let total = store.threadMessagesByRoot.count
-        return total == 1 ? "1 active" : "\(total) active"
+        return items.count == 1 ? "1 active" : "\(items.count) active"
     }
 
     private var savedCount: Int {
@@ -107,13 +105,13 @@ struct IMV2HomeView: View {
         }
     }
 
-    // MARK: - Workspace Header (RichLogic + Ember Top Wash)
+    // MARK: - Workspace Header (Server Name + Ember Top Wash)
 
     private var workspaceHeader: some View {
         HStack(spacing: IMV2Space.gap) {
-            IMV2WorkspaceMark(name: IMV2Preferences.workspaceName, size: 36)
+            IMV2WorkspaceMark(name: store.displayWorkspaceName, size: 36)
             if !isNarrowHeader {
-                Text(IMV2Preferences.workspaceName)
+                Text(store.displayWorkspaceName)
                     .font(.title.bold())
                     .foregroundStyle(IMV2Color.label)
                     .lineLimit(1)
@@ -134,9 +132,9 @@ struct IMV2HomeView: View {
                     title: "Threads",
                     subtitle: activeThreadSubtitle,
                     systemImage: "text.bubble",
-                    highlighted: store.threadUnreadCountByRoot.values.reduce(0, +) > 0
+                    highlighted: threadsInbox.contains { $0.unreadCount > 0 }
                 ) {
-                    openFirstActiveThread()
+                    nav.showingThreads = true
                 }
                 .accessibilityIdentifier("home.quickCard.threads")
 
@@ -148,7 +146,7 @@ struct IMV2HomeView: View {
                 ) {
                     nav.showingLater = true
                 }
-                .accessibilityIdentifier("home.quickCard.saved")
+                .accessibilityIdentifier("home.quickCard.later")
 
                 if draftCount > 0 {
                     quickCard(
@@ -456,16 +454,6 @@ struct IMV2HomeView: View {
     }
 
     // MARK: - Quick Card Actions
-
-    private func openFirstActiveThread() {
-        if let rootID = store.threadUnreadCountByRoot.first(where: { $0.value > 0 })?.key
-            ?? store.threadMessagesByRoot.keys.sorted().first,
-           let firstReply = store.threadMessagesByRoot[rootID]?.first {
-            nav.openThread(conversationID: firstReply.conversationID, rootID: rootID)
-        } else if let channel = store.channels.first {
-            nav.selectConversation(channel.id, in: layoutMode)
-        }
-    }
 
     private func openFirstDraft() {
         guard let key = store.drafts.first(where: { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.key else {

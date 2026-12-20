@@ -43,8 +43,17 @@ struct IMV2MessageRow: View {
     var threadSummary: IMV2ThreadSummary? = nil
     var threadWorkingLabel: String? = nil
     var isSaved: Bool = false
+    /// Timeline only: an also-sent reply shows "Replied to a thread: …" and
+    /// "View thread · N replies", both opening its thread.
     var showsAlsoSentContext: Bool = false
+    /// The also-sent reply's root (`nil` until it is known).
+    var alsoSentRoot: IMV2Message? = nil
+    /// Thread only: "Also sent to #release" / "Also sent to DM".
+    var threadTag: String? = nil
     var isHighlighted: Bool = false
+    /// Tapping the row (outside links, reactions, images and the avatar)
+    /// opens or starts the message's thread.
+    var opensThreadOnTap: Bool = false
     let actions: IMV2MessageActions
 
     @Environment(\.gianAccent) private var accent
@@ -67,10 +76,8 @@ struct IMV2MessageRow: View {
             avatarColumn
 
             VStack(alignment: .leading, spacing: 5) {
-                if showsAlsoSentContext && message.isThreadReply {
-                    Label("Replied to a thread", systemImage: "arrowshape.turn.up.left")
-                        .font(.footnote)
-                        .foregroundStyle(IMV2Color.label3)
+                if showsAlsoSentContext && message.isAlsoSentReply {
+                    alsoSentContext
                 }
                 if !isGrouped {
                     header
@@ -113,6 +120,20 @@ struct IMV2MessageRow: View {
                     )
                 }
 
+                if showsAlsoSentContext && message.isAlsoSentReply, let open = actions.onOpenThread {
+                    viewThreadBar(open: open)
+                }
+
+                if let threadTag {
+                    Label(threadTag, systemImage: "arrowshape.turn.up.forward")
+                        .font(.caption)
+                        .foregroundStyle(IMV2Color.label3)
+                        // One element read as its text (not the icon's name).
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(threadTag)
+                        .accessibilityIdentifier("message.alsoSentTag.\(message.id)")
+                }
+
                 deliveryFooter
             }
         }
@@ -122,6 +143,16 @@ struct IMV2MessageRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(isHighlighted ? IMV2Color.youSoft.opacity(0.6) : Color.clear)
         .contentShape(Rectangle())
+        // Buttons inside the row (links, reactions, images, avatar, name) win
+        // over this tap; anywhere else opens the thread.
+        .onTapGesture {
+            if opensThreadOnTap, !message.isDeleted, let open = actions.onOpenThread {
+                open()
+            }
+        }
+        .accessibilityAction(named: "Open Thread") {
+            if !message.isDeleted, let open = actions.onOpenThread { open() }
+        }
         .contextMenu { if !message.isDeleted { contextMenuItems } }
         // `.contain` keeps the row's own id off its children (thread bar, chips).
         .accessibilityElement(children: .contain)
@@ -129,6 +160,44 @@ struct IMV2MessageRow: View {
     }
 
     // MARK: Pieces
+
+    /// "↳ Replied to a thread: <root excerpt>" above an also-sent reply.
+    private var alsoSentContext: some View {
+        Button {
+            actions.onOpenThread?()
+        } label: {
+            Label(IMV2AlsoSendLogic.repliedContext(root: alsoSentRoot), systemImage: "arrowshape.turn.up.left")
+                .font(.footnote)
+                .foregroundStyle(IMV2Color.label3)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens the thread")
+        .accessibilityIdentifier("message.repliedTo.\(message.id)")
+    }
+
+    /// "View thread · 3 replies" under an also-sent reply.
+    private func viewThreadBar(open: @escaping () -> Void) -> some View {
+        let liveCount = (store.threadMessagesByRoot[message.threadRootID] ?? []).filter { !$0.isDeleted }.count
+        let count = max(alsoSentRoot?.replyCount ?? 0, liveCount)
+        return Button(action: open) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.bubble")
+                    .font(.footnote.weight(.semibold))
+                Text(IMV2AlsoSendLogic.viewThreadLabel(replyCount: count))
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(IMV2Color.accentText(for: accent))
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("thread.view.\(message.id)")
+    }
 
     @ViewBuilder
     private var avatarColumn: some View {
@@ -264,11 +333,11 @@ struct IMV2MessageRow: View {
     }
 
     private var mentionTokens: [IMV2MentionToken] {
-        let me = store.currentMemberID
-        return message.mentions.compactMap { actor in
-            guard let member = store.membersByID[actor.id] else { return nil }
-            return IMV2MentionToken(text: "@\(member.displayName)", isYou: actor.id == me)
-        }
+        IMV2MentionLogic.highlightTokens(
+            for: message.mentions,
+            membersByID: store.membersByID,
+            currentMemberID: store.currentMemberID
+        )
     }
 }
 
@@ -308,8 +377,10 @@ struct IMV2MessageBody: View {
     private func highlighted(_ paragraph: String) -> AttributedString {
         var attributed = MarkdownCache.inline(paragraph) ?? AttributedString(paragraph)
         let plain = String(attributed.characters)
+        var claimed: [Range<String.Index>] = []
         for token in mentionTokens {
-            for range in IMV2MentionLogic.mentionRanges(of: token.text, in: plain) {
+            for range in IMV2MentionLogic.mentionRanges(of: token.text, in: plain) where !claimed.contains(where: { $0.overlaps(range) }) {
+                claimed.append(range)
                 let lower = plain.distance(from: plain.startIndex, to: range.lowerBound)
                 let length = plain.distance(from: range.lowerBound, to: range.upperBound)
                 let start = attributed.characters.index(attributed.startIndex, offsetBy: lower)
