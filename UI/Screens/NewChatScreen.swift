@@ -202,7 +202,7 @@ struct NewChatScreen: View {
         ComposerView(
             draft: Binding(
                 get: { composer.draft.text },
-                set: onEditDraft
+                set: { onEditDraft($0) }
             ),
             attachments: composer.draft.attachments,
             sendPhase: SendPhasePresentation(composer.send),
