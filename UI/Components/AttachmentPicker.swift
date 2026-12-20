@@ -59,7 +59,27 @@ struct AttachmentPickerButton: View {
         let selection = photoSelection
         guard !selection.isEmpty else { return }
         defer { photoSelection = [] }
+        for (input, thumbnail) in await Self.load(photos: selection) {
+            onPicked(input, thumbnail)
+        }
+    }
+
+    private func loadFile(_ url: URL) {
+        if let picked = Self.load(fileURL: url) {
+            onPicked(picked.0, picked.1)
+        }
+    }
+}
+
+// MARK: - Shared Loading (also used by the IM v2 composer)
+
+extension AttachmentPickerButton {
+    /// Reads picked library photos as readable images (HEIC becomes JPEG,
+    /// huge images are scaled down) named "Photo <date> <n>.<ext>".
+    @MainActor
+    static func load(photos selection: [PhotosPickerItem]) async -> [(AttachmentDraftInput, Image?)] {
         let stamp = PickedImage.stamp.string(from: Date())
+        var result: [(AttachmentDraftInput, Image?)] = []
         for (index, item) in selection.enumerated() {
             guard let data = try? await item.loadTransferable(type: Data.self),
                   let image = PickedImage.prepare(data, type: item.supportedContentTypes.first) else { continue }
@@ -68,26 +88,27 @@ struct AttachmentPickerButton: View {
             let number = selection.count > 1 ? " \(index + 1)" : ""
             let filename = "Photo \(stamp)\(number).\(image.fileExtension)"
             let thumbnail = UIImage(data: image.data).map { Image(uiImage: $0) }
-            onPicked(AttachmentDraftInput(filename: filename, mime: image.mime, bytes: image.data), thumbnail)
+            result.append((AttachmentDraftInput(filename: filename, mime: image.mime, bytes: image.data), thumbnail))
         }
+        return result
     }
 
-    private func loadFile(_ url: URL) {
+    /// Reads a file from the Files picker with security-scoped access.
+    static func load(fileURL url: URL) -> (AttachmentDraftInput, Image?)? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
-        guard let data = try? Data(contentsOf: url) else { return }
+        guard let data = try? Data(contentsOf: url) else { return nil }
         let type = UTType(filenameExtension: url.pathExtension)
         if type?.conforms(to: .image) == true, let image = PickedImage.prepare(data, type: type) {
             let name = image.data == data ? url.lastPathComponent
                 : url.deletingPathExtension().lastPathComponent + "." + image.fileExtension
-            onPicked(AttachmentDraftInput(filename: name, mime: image.mime, bytes: image.data),
-                     UIImage(data: image.data).map { Image(uiImage: $0) })
-            return
+            return (AttachmentDraftInput(filename: name, mime: image.mime, bytes: image.data),
+                    UIImage(data: image.data).map { Image(uiImage: $0) })
         }
         let mime = type?.preferredMIMEType ?? "application/octet-stream"
-        onPicked(AttachmentDraftInput(filename: url.lastPathComponent, mime: mime, bytes: data), nil)
+        return (AttachmentDraftInput(filename: url.lastPathComponent, mime: mime, bytes: data), nil)
     }
 }
 

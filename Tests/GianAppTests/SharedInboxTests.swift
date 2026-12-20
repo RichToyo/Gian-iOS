@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class SharedInboxTests: XCTestCase {
-    private var root: URL!
+    nonisolated(unsafe) private var root: URL!
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("inbox-\(UUID().uuidString)", isDirectory: true)

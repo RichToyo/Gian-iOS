@@ -47,7 +47,7 @@ struct BotRow: View {
         case .failed: GianTheme.Colors.failure
         default: GianTheme.Colors.secondaryLabel
         }
-        return agent + Text(" · ") + Text(status.text).foregroundStyle(color)
+        return Text("\(agent) · \(Text(status.text).foregroundStyle(color))")
     }
 
     var body: some View {

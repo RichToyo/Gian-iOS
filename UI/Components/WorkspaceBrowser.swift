@@ -18,8 +18,15 @@ struct WorkspaceBrowserSheet: View {
     }
 }
 
+private struct CloseWorkspaceBrowserKey: EnvironmentKey {
+    static var defaultValue: (() -> Void)? { nil }
+}
+
 extension EnvironmentValues {
-    @Entry var closeWorkspaceBrowser: (() -> Void)? = nil
+    var closeWorkspaceBrowser: (() -> Void)? {
+        get { self[CloseWorkspaceBrowserKey.self] }
+        set { self[CloseWorkspaceBrowserKey.self] = newValue }
+    }
 }
 
 /// Done on every level of the Files sheet.

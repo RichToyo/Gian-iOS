@@ -3,6 +3,7 @@ import XCTest
 /// UI tests launch the app with the explicit `-previewScript` argument, which
 /// selects the fictional PreviewGianClientService. Production bootstrap never
 /// consults this; there is no silent preview fallback.
+@MainActor
 final class GianUITests: XCTestCase {
 
     override func setUpWithError() throws {

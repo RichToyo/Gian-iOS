@@ -3,6 +3,7 @@ import XCTest
 /// Walks every primary surface against the scripted preview service and
 /// attaches a screenshot of each, for design review. Export with
 /// `xcrun xcresulttool export attachments --path <result.xcresult> --output-path <dir>`.
+@MainActor
 final class ScreenshotTourUITests: XCTestCase {
 
     override func setUpWithError() throws {

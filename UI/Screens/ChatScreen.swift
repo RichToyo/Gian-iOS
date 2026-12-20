@@ -249,7 +249,7 @@ struct ChatScreen: View {
             ComposerView(
             draft: Binding(
                 get: { held ? "" : composer.draft.text },
-                set: onEditDraft
+                set: { onEditDraft($0) }
             ),
             attachments: held ? [] : composer.draft.attachments,
             sendPhase: held ? .held : SendPhasePresentation(composer.send),

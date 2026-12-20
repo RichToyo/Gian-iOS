@@ -1,70 +1,53 @@
 import SwiftUI
 import GianCore
 
-/// Application entry.
+/// Application entry for Gian iOS v2 (pure IM client bound to `IMV2Store`).
 ///
-/// Production composes `GianLiveClient` over explicit protected SQLite storage
-/// and retains it for the application's lifetime. Bootstrap failures render an
-/// honest error — no preview or in-memory fallback is ever substituted.
+/// Production composes `IMV2Store` over `KeychainIMV2CredentialStore` and
+/// protected `IMV2SQLiteCache`. Bootstrap storage failures render an honest
+/// error — no preview or in-memory fallback is ever substituted.
 ///
-/// One long-lived coordinator (owned by the client) consumes events and
-/// diagnostics; views contain no socket or stream tasks. Restoration passes
-/// only the remembered nonsecret hint to the service factory; the UI never
-/// manufactures authorization.
+/// Legacy Host/Workspace/Changes/AddHost navigation is decoupled from live app
+/// startup. Preview fixtures are activated solely by the explicit `-imv2Preview`
+/// launch argument for Simulator testing and screenshot capture.
 @main
 struct GianApp: App {
     @UIApplicationDelegateAdaptor(GianAppDelegate.self) private var appDelegate
-    private let liveClient: GianLiveClient?
-    private let previewStore: GianClientStore?
+    private let liveStore: IMV2Store?
+    private let previewConfig: IMV2PreviewLaunchConfig
     private let bootstrapError: GianAppComposition.BootstrapError?
 
     @MainActor
     init() {
-        if let injected = GianAppComposition.makeStoreFromLaunchEnvironment() {
-            // Explicit UI-test injection; never a failure fallback.
-            self.liveClient = nil
-            self.previewStore = injected
+        let preview = IMV2PreviewLaunchConfig.fromProcessArguments()
+        self.previewConfig = preview
+        if preview.enabled {
+            self.liveStore = nil
             self.bootstrapError = nil
             return
         }
-        self.previewStore = nil
+
         do {
-            let client = try GianAppComposition.makeLiveClient()
-            client.start()
-            PushNotifications.shared.attach(client.store)
-            self.liveClient = client
+            let cache = try IMV2SQLiteCache.applicationSupport(applicationIdentifier: "dev.gian.ios")
+            let store = IMV2Store(
+                credentialStore: KeychainIMV2CredentialStore(),
+                cache: cache
+            )
+            self.liveStore = store
             self.bootstrapError = nil
-        } catch let error as GianAppComposition.BootstrapError {
-            self.liveClient = nil
-            self.bootstrapError = error
+            IMV2PushBridge.shared.attach(store)
         } catch {
-            self.liveClient = nil
-            self.bootstrapError = .clientUnavailable
+            self.liveStore = nil
+            self.bootstrapError = .storageUnavailable
         }
     }
 
     var body: some Scene {
         WindowGroup {
-            if let liveClient {
-                AppRootView(store: liveClient.store)
-                    .task {
-                        // Restore from cached evidence when a remembered hint
-                        // exists. A hint is not authorization; the service
-                        // factory alone produces evidence.
-                        guard let hint = RestorationHintStore.load() else { return }
-                        await liveClient.restoreCachedAuthorization(
-                            server: hint.server,
-                            account: hint.account,
-                            selectedHost: hint.host
-                        )
-                    }
-            } else if let previewStore {
-                PreviewStoreContainer(
-                    store: previewStore,
-                    drivesSetupToReady: GianAppComposition.previewDrivesSetupToReady
-                ) { store in
-                    AppRootView(store: store)
-                }
+            if previewConfig.enabled {
+                IMV2PreviewContainerView(config: previewConfig)
+            } else if let liveStore {
+                IMV2AppRootView(store: liveStore, previewConfig: previewConfig)
             } else {
                 BootstrapFailureView(error: bootstrapError)
             }
@@ -83,7 +66,7 @@ struct BootstrapFailureView: View {
             systemImage: "exclamationmark.triangle",
             description: Text(failureDescription)
         )
-        .background(GianTheme.Colors.background)
+        .background(IMV2Color.background)
     }
 
     private var failureDescription: String {

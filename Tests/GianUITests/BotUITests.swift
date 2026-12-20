@@ -3,6 +3,7 @@ import XCTest
 /// Bots against the scripted preview Host (`-previewBots`): the Bots rows at
 /// the top of the list, the bot's IM chat with its question answered there,
 /// its Activity, and a Worker opened from it as an ordinary chat.
+@MainActor
 final class BotUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
