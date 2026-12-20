@@ -29,11 +29,13 @@ struct GianApp: App {
 
         do {
             let cache = try IMV2SQLiteCache.applicationSupport(applicationIdentifier: "dev.gian.ios")
-            self.liveStore = IMV2Store(
+            let store = IMV2Store(
                 credentialStore: KeychainIMV2CredentialStore(),
                 cache: cache
             )
+            self.liveStore = store
             self.bootstrapError = nil
+            IMV2PushBridge.shared.attach(store)
         } catch {
             self.liveStore = nil
             self.bootstrapError = .storageUnavailable

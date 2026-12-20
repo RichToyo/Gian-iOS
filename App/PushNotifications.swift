@@ -301,11 +301,14 @@ extension PushNotifications: UNUserNotificationCenterDelegate {
 final class GianAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // Before launch finishes, so a tap that launched the app is delivered.
-        UNUserNotificationCenter.current().delegate = PushNotifications.shared
+        // IM v2 pushes are handled by the bridge; Host notices are passed on
+        // to `PushNotifications`.
+        UNUserNotificationCenter.current().delegate = IMV2PushBridge.shared
         return true
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        IMV2PushBridge.shared.didRegister(token: deviceToken)
         PushNotifications.shared.didRegister(token: deviceToken)
     }
 

@@ -17,6 +17,11 @@ final class NotificationService: UNNotificationServiceExtension {
             return
         }
         best = content
+        // IM v2 messages: plain APNs alerts, improved with local names.
+        if IMV2PushPreview.apply(to: content, directory: IMV2PushPreview.loadDirectory()) {
+            contentHandler(content)
+            return
+        }
         let keys = PushKeyStore()
         let names = UserDefaults(suiteName: PushNotices.appGroup)?.dictionary(forKey: PushNotices.hostNamesKey) as? [String: String]
         let outcome = PushNoticeDelivery.apply(to: content, key: { keys.load(hostID: $0) }, hostNames: names)

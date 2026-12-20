@@ -23,6 +23,11 @@ struct IMV2AppRootView: View {
         GianAccent(rawValue: storedAccent) ?? IMV2Preferences.defaultAccent
     }
 
+    private var pushDirectorySignature: [String] {
+        store.conversationsByID.values.map { "\($0.id)|\($0.name)" }.sorted()
+            + store.membersByID.values.map { "\($0.id)|\($0.displayName)" }.sorted()
+    }
+
     var body: some View {
         Group {
             if !bootstrapped && !previewConfig.enabled {
@@ -55,12 +60,22 @@ struct IMV2AppRootView: View {
                 await store.bootstrapFromCache()
                 bootstrapped = true
                 if store.authState.isAuthenticated {
+                    await IMV2PushBridge.shared.registerIfAllowed()
                     await store.refreshAll()
                     await store.connectRealtime()
                 }
             } else {
                 bootstrapped = true
             }
+        }
+        .onChange(of: store.authState.isAuthenticated) { _, authenticated in
+            guard authenticated, !previewConfig.enabled else { return }
+            Task { await IMV2PushBridge.shared.registerIfAllowed() }
+        }
+        // Names for rich notification previews (Notification Service extension).
+        .onChange(of: pushDirectorySignature, initial: true) { _, _ in
+            guard !previewConfig.enabled else { return }
+            IMV2PushBridge.shared.publishDirectory()
         }
         .onChange(of: scenePhase) { _, phase in
             guard !previewConfig.enabled, store.authState.isAuthenticated else { return }
@@ -99,7 +114,14 @@ struct IMV2PreviewContainerView: View {
         }
         .task {
             guard store == nil else { return }
-            store = await IMV2PreviewFixtures.makeStore(authenticated: config.screen != .enroll, screen: config.screen)
+            let created = await IMV2PreviewFixtures.makeStore(authenticated: config.screen != .enroll, screen: config.screen)
+            store = created
+            // Simulator routing check without APNs: `-imv2InjectPush '<payload JSON>'`
+            // is handled exactly like a notification tap.
+            IMV2PushBridge.shared.attach(created)
+            if let userInfo = IMV2PreviewLaunchConfig.injectedPushUserInfo() {
+                IMV2PushBridge.shared.handleTap(userInfo: userInfo)
+            }
         }
     }
 }
