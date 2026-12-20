@@ -280,6 +280,24 @@ public final class IMV2APIClient: Sendable {
         memberIDs: [String] = [],
         opID: String = UUID().uuidString.lowercased()
     ) async throws -> IMV2Conversation {
+        try await createChannel(
+            name: name,
+            topic: topic,
+            discoverable: discoverable,
+            members: memberIDs.map { IMV2Actor(kind: .human, id: $0) },
+            opID: opID
+        )
+    }
+
+    /// Creates a channel and adds `members` with their real actor kind: the
+    /// server rejects a bot added as `human` with 409.
+    public func createChannel(
+        name: String,
+        topic: String = "",
+        discoverable: Bool = true,
+        members: [IMV2Actor],
+        opID: String = UUID().uuidString.lowercased()
+    ) async throws -> IMV2Conversation {
         struct CreateConversationCmd: Encodable {
             let opID: String
             let actor: IMV2Actor
@@ -311,9 +329,10 @@ public final class IMV2APIClient: Sendable {
         var created: IMV2Conversation = try await sendSignedJSON(method: "POST", path: "/v2/conversations/create", queryItems: [], body: cmd)
 
         var addedIDs: [String] = [credentials.memberID]
-        for memberID in memberIDs where !memberID.isEmpty && memberID != credentials.memberID && !addedIDs.contains(memberID) {
-            try await upsertMember(conversationID: created.id, memberID: memberID, kind: .human, role: .member)
-            addedIDs.append(memberID)
+        for member in members where !member.id.isEmpty && member.id != credentials.memberID && !addedIDs.contains(member.id) {
+            let kind: IMV2ActorKind = member.kind == .bot ? .bot : .human
+            try await upsertMember(conversationID: created.id, memberID: member.id, kind: kind, role: .member)
+            addedIDs.append(member.id)
         }
         if created.memberIDs.isEmpty {
             created.memberIDs = addedIDs
@@ -443,6 +462,21 @@ public final class IMV2APIClient: Sendable {
             }
         }
         return messages
+    }
+
+    /// One message by ID (`GET /v2/message`): a thread root that is not in the
+    /// loaded timeline, or a saved message from older history.
+    public func getMessage(conversationID: String, messageID: String) async throws -> IMV2Message {
+        let query = [
+            URLQueryItem(name: "conversation_id", value: conversationID),
+            URLQueryItem(name: "message_id", value: messageID),
+        ]
+        let data = try await sendSignedRaw(method: "GET", path: "/v2/message", queryItems: query, body: Optional<EmptyBody>.none)
+        struct Envelope: Decodable { let message: IMV2Message }
+        if let wrapped = try? IMV2JSON.makeDecoder().decode(Envelope.self, from: data) {
+            return wrapped.message
+        }
+        return try Self.decodeJSON(IMV2Message.self, from: data)
     }
 
     public func sendMessage(
@@ -735,6 +769,44 @@ public final class IMV2APIClient: Sendable {
         _ = try await sendSignedRaw(method: "POST", path: "/v2/threads/read", queryItems: [], body: cmd)
     }
 
+    // MARK: - V2 Thread Follows
+
+    /// Threads the member follows (`GET /v2/threads/follows`).
+    public func listThreadFollows() async throws -> [IMV2ThreadFollow] {
+        var query = [URLQueryItem(name: "member_id", value: credentials.memberID)]
+        if !credentials.companyID.isEmpty {
+            query.append(URLQueryItem(name: "company_id", value: credentials.companyID))
+        }
+        let data = try await sendSignedRaw(method: "GET", path: "/v2/threads/follows", queryItems: query, body: Optional<EmptyBody>.none)
+        return try Self.decodeList(IMV2ThreadFollow.self, from: data, wrapperKeys: ["follows", "items", "threads"])
+    }
+
+    /// Follows or unfollows a thread (`POST /v2/threads/follow`).
+    public func followThread(
+        conversationID: String,
+        rootID: String,
+        following: Bool,
+        opID: String = UUID().uuidString.lowercased()
+    ) async throws {
+        struct FollowThreadCmd: Encodable {
+            let opID: String
+            let actor: IMV2Actor
+            let conversationID: String
+            let rootID: String
+            let following: Bool
+
+            enum CodingKeys: String, CodingKey {
+                case opID = "op_id"
+                case actor
+                case conversationID = "conversation_id"
+                case rootID = "root_id"
+                case following
+            }
+        }
+        let cmd = FollowThreadCmd(opID: opID, actor: selfActor, conversationID: conversationID, rootID: rootID, following: following)
+        _ = try await sendSignedRaw(method: "POST", path: "/v2/threads/follow", queryItems: [], body: cmd)
+    }
+
     // MARK: - V2 Attachments
 
     public func uploadAttachment(
@@ -879,7 +951,8 @@ public final class IMV2APIClient: Sendable {
         if !credentials.companyID.isEmpty {
             items.append(URLQueryItem(name: "company_id", value: credentials.companyID))
         }
-        return try await sendSignedJSON(method: "GET", path: "/v2/events/latest", queryItems: items, body: Optional<EmptyBody>.none)
+        let data = try await sendSignedRaw(method: "GET", path: "/v2/events/latest", queryItems: items, body: Optional<EmptyBody>.none)
+        return try Self.decodeSeq(from: data)
     }
 
     public func listEvents(afterSeq: Int64, limit: Int = 200) async throws -> [IMV2RealtimeEvent] {
@@ -940,6 +1013,49 @@ public final class IMV2APIClient: Sendable {
         } catch {
             throw IMV2APIError.encodingFailed("Failed to sign request: \(error)")
         }
+    }
+
+    /// Decodes `[T]`, or an object that wraps the array under one of `wrapperKeys`.
+    static func decodeList<T: Decodable>(_ type: T.Type, from data: Data, wrapperKeys: [String]) throws -> [T] {
+        let decoder = IMV2JSON.makeDecoder()
+        if let list = try? decoder.decode([T].self, from: data) {
+            return list
+        }
+        if data.isEmpty { return [] }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw IMV2APIError.decodingFailed("Failed to decode [\(T.self)]")
+        }
+        let arrays = object.filter { $0.value is [Any] }
+        let chosen = wrapperKeys.lazy.compactMap { arrays[$0] }.first
+            ?? (arrays.count == 1 ? arrays.first?.value : nil)
+        if let chosen, let arrayData = try? JSONSerialization.data(withJSONObject: chosen) {
+            return try decodeJSON([T].self, from: arrayData)
+        }
+        if arrays.isEmpty { return [] }
+        throw IMV2APIError.decodingFailed("Failed to decode [\(T.self)]")
+    }
+
+    /// Decodes a bare sequence number or `{"seq"|"latest_seq"|"event_seq": N}`.
+    static func decodeSeq(from data: Data) throws -> Int64 {
+        let decoder = IMV2JSON.makeDecoder()
+        if let bare = try? decoder.decode(Int64.self, from: data) {
+            return bare
+        }
+        struct Wrapped: Decodable {
+            let seq: Int64?
+            let latestSeq: Int64?
+            let eventSeq: Int64?
+            enum CodingKeys: String, CodingKey {
+                case seq
+                case latestSeq = "latest_seq"
+                case eventSeq = "event_seq"
+            }
+        }
+        if let wrapped = try? decoder.decode(Wrapped.self, from: data),
+           let value = wrapped.latestSeq ?? wrapped.seq ?? wrapped.eventSeq {
+            return value
+        }
+        throw IMV2APIError.decodingFailed("Failed to decode the latest event sequence")
     }
 
     static func normalizeServerURL(_ url: URL) -> URL {

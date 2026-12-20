@@ -190,6 +190,32 @@ public actor IMV2SQLiteCache {
         }
     }
 
+    // MARK: - Metadata
+
+    /// A small persisted value (e.g. `workspace_name`), `nil` when unset.
+    public func loadMetadata(key: String) throws -> String? {
+        try withStatement("SELECT value FROM metadata WHERE key = ?") { stmt in
+            try bindText(key, to: stmt, index: 1)
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return nil }
+            guard step == SQLITE_ROW else {
+                throw IMV2CacheError.unavailable("Failed reading metadata")
+            }
+            return readText(stmt, column: 0)
+        }
+    }
+
+    public func setMetadata(key: String, value: String) throws {
+        try withStatement("""
+            INSERT INTO metadata(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """) { stmt in
+            try bindText(key, to: stmt, index: 1)
+            try bindText(value, to: stmt, index: 2)
+            try stepDone(stmt)
+        }
+    }
+
     // MARK: - Members
 
     public func upsertMembers(_ members: [IMV2Member]) throws {

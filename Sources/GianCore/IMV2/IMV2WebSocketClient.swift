@@ -279,6 +279,9 @@ public enum IMV2WebSocketFrame: Sendable {
 
 public protocol IMV2WebSocketTaskProtocol: Sendable {
     func resume()
+    /// Returns once the server accepted the upgrade (`didOpenWithProtocol`);
+    /// throws if the handshake failed or the socket closed first.
+    func waitUntilOpen() async throws
     func receive() async throws -> IMV2WebSocketFrame
     func sendPing() async throws
     func cancel(closeCode: URLSessionWebSocketTask.CloseCode)
@@ -290,7 +293,15 @@ public protocol IMV2WebSocketFactory: Sendable {
 }
 
 private final class URLSessionWebSocketTaskAdapter: IMV2WebSocketTaskProtocol, @unchecked Sendable {
+    private enum OpenState {
+        case pending([CheckedContinuation<Void, Error>])
+        case opened
+        case failed(Error)
+    }
+
     private let task: URLSessionWebSocketTask
+    private let lock = NSLock()
+    private var openState: OpenState = .pending([])
 
     init(task: URLSessionWebSocketTask) {
         self.task = task
@@ -302,6 +313,51 @@ private final class URLSessionWebSocketTaskAdapter: IMV2WebSocketTaskProtocol, @
 
     func resume() {
         task.resume()
+    }
+
+    func waitUntilOpen() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            switch openState {
+            case .pending(var waiters):
+                waiters.append(continuation)
+                openState = .pending(waiters)
+                lock.unlock()
+            case .opened:
+                lock.unlock()
+                continuation.resume()
+            case .failed(let error):
+                lock.unlock()
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    /// `urlSession(_:webSocketTask:didOpenWithProtocol:)`.
+    func markOpened() {
+        settle(.opened)
+    }
+
+    /// The handshake failed, or the socket closed before opening.
+    func markFailed(_ error: Error) {
+        settle(.failed(error))
+    }
+
+    private func settle(_ next: OpenState) {
+        lock.lock()
+        guard case .pending(let waiters) = openState else {
+            lock.unlock()
+            return
+        }
+        openState = next
+        lock.unlock()
+        for waiter in waiters {
+            switch next {
+            case .opened: waiter.resume()
+            case .failed(let error): waiter.resume(throwing: error)
+            case .pending: break
+            }
+        }
     }
 
     func receive() async throws -> IMV2WebSocketFrame {
@@ -330,18 +386,58 @@ private final class URLSessionWebSocketTaskAdapter: IMV2WebSocketTaskProtocol, @
 
     func cancel(closeCode: URLSessionWebSocketTask.CloseCode) {
         task.cancel(with: closeCode, reason: nil)
+        markFailed(CancellationError())
+    }
+}
+
+/// Routes URLSession WebSocket delegate callbacks to the adapter of each task.
+private final class WebSocketOpenRouter: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var adapters: [Int: URLSessionWebSocketTaskAdapter] = [:]
+
+    func register(_ adapter: URLSessionWebSocketTaskAdapter, for task: URLSessionTask) {
+        lock.withLock { adapters[task.taskIdentifier] = adapter }
+    }
+
+    private func adapter(for task: URLSessionTask, remove: Bool = false) -> URLSessionWebSocketTaskAdapter? {
+        lock.withLock {
+            remove ? adapters.removeValue(forKey: task.taskIdentifier) : adapters[task.taskIdentifier]
+        }
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        adapter(for: webSocketTask)?.markOpened()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        adapter(for: webSocketTask)?.markFailed(URLError(.networkConnectionLost))
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        adapter(for: task, remove: true)?.markFailed(error ?? URLError(.networkConnectionLost))
     }
 }
 
 public final class URLSessionIMV2WebSocketFactory: IMV2WebSocketFactory {
     private let session: URLSession
+    private let router: WebSocketOpenRouter
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    public init(configuration: URLSessionConfiguration = .default) {
+        let router = WebSocketOpenRouter()
+        self.router = router
+        self.session = URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
     }
 
     public func makeWebSocketTask(for request: URLRequest) -> any IMV2WebSocketTaskProtocol {
-        URLSessionWebSocketTaskAdapter(task: session.webSocketTask(with: request))
+        let task = session.webSocketTask(with: request)
+        let adapter = URLSessionWebSocketTaskAdapter(task: task)
+        router.register(adapter, for: task)
+        return adapter
     }
 }
 
@@ -488,8 +584,21 @@ public actor IMV2WebSocketClient {
             currentSocket = socket
             socket.resume()
 
-            // Optional catch-up replay via /v2/events before/alongside live frames.
-            if let catchUp {
+            // `.connected` only once the server accepted the upgrade.
+            var terminalError: Error?
+            do {
+                try await socket.waitUntilOpen()
+            } catch {
+                terminalError = error
+            }
+
+            if terminalError == nil {
+                emit(.connectionStateChanged(.connected))
+                attempt = 0
+            }
+
+            // Optional catch-up replay via /v2/events once the socket is open.
+            if terminalError == nil, let catchUp {
                 do {
                     let missed = try await catchUp(lastSeq)
                     for ev in missed {
@@ -506,13 +615,9 @@ public actor IMV2WebSocketClient {
                 }
             }
 
-            emit(.connectionStateChanged(.connected))
-            attempt = 0
-
             let pingTask = startPingLoop(socket: socket)
-            var terminalError: Error?
 
-            while !isStopped && !Task.isCancelled {
+            while terminalError == nil && !isStopped && !Task.isCancelled {
                 do {
                     let frame = try await socket.receive()
                     let payloadData: Data

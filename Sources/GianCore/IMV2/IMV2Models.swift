@@ -392,6 +392,8 @@ public struct IMV2MeResponse: Codable, Sendable, Equatable {
     public var device: IMV2Device
     public var hostedBots: [IMV2Member]
     public var latestSeq: Int64
+    /// The workspace (company) display name shown on Home, when the server sends one.
+    public var workspaceName: String?
 
     enum CodingKeys: String, CodingKey {
         case companyID = "company_id"
@@ -399,6 +401,29 @@ public struct IMV2MeResponse: Codable, Sendable, Equatable {
         case device
         case hostedBots = "hosted_bots"
         case latestSeq = "latest_seq"
+        case workspaceName = "company_name"
+    }
+
+    /// Other spellings of the workspace name seen across server versions.
+    private enum NameKeys: String, CodingKey {
+        case companyDisplayName = "company_display_name"
+        case workspaceName = "workspace_name"
+        case company
+        case workspace
+    }
+
+    private struct NamedEntity: Decodable {
+        let displayName: String?
+        let name: String?
+
+        enum CodingKeys: String, CodingKey {
+            case displayName = "display_name"
+            case name
+        }
+
+        var resolved: String? {
+            [displayName, name].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        }
     }
 
     public init(
@@ -406,13 +431,15 @@ public struct IMV2MeResponse: Codable, Sendable, Equatable {
         member: IMV2Member,
         device: IMV2Device,
         hostedBots: [IMV2Member] = [],
-        latestSeq: Int64 = 0
+        latestSeq: Int64 = 0,
+        workspaceName: String? = nil
     ) {
         self.companyID = companyID
         self.member = member
         self.device = device
         self.hostedBots = hostedBots
         self.latestSeq = latestSeq
+        self.workspaceName = workspaceName
     }
 
     public init(from decoder: any Decoder) throws {
@@ -422,6 +449,18 @@ public struct IMV2MeResponse: Codable, Sendable, Equatable {
         self.device = try container.decode(IMV2Device.self, forKey: .device)
         self.hostedBots = try container.decodeIfPresent([IMV2Member].self, forKey: .hostedBots) ?? []
         self.latestSeq = try container.decodeIfPresent(Int64.self, forKey: .latestSeq) ?? 0
+
+        let names = try decoder.container(keyedBy: NameKeys.self)
+        let candidates: [String?] = [
+            try? container.decodeIfPresent(String.self, forKey: .workspaceName),
+            try? names.decodeIfPresent(String.self, forKey: .companyDisplayName),
+            try? names.decodeIfPresent(String.self, forKey: .workspaceName),
+            (try? names.decodeIfPresent(NamedEntity.self, forKey: .company))??.resolved,
+            (try? names.decodeIfPresent(NamedEntity.self, forKey: .workspace))??.resolved,
+        ]
+        self.workspaceName = candidates
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
     }
 }
 
@@ -790,6 +829,54 @@ public struct IMV2SavedItem: Identifiable, Codable, Sendable, Equatable {
         self.memberID = memberID
         self.done = done
         self.createdAt = createdAt
+    }
+}
+
+/// A thread the member follows (`GET /v2/threads/follows`): its replies show
+/// in Threads and Activity even when the member never posted in it.
+public struct IMV2ThreadFollow: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public var conversationID: String
+    public var rootID: String
+    public var memberID: String
+    public var following: Bool
+    public var updatedAt: Date?
+
+    public var id: String { "\(conversationID):\(rootID)" }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case rootID = "root_id"
+        case memberID = "member_id"
+        case following
+        case updatedAt = "updated_at"
+        case createdAt = "created_at"
+    }
+
+    public init(conversationID: String, rootID: String, memberID: String = "", following: Bool = true, updatedAt: Date? = nil) {
+        self.conversationID = conversationID
+        self.rootID = rootID
+        self.memberID = memberID
+        self.following = following
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.conversationID = try container.decodeIfPresent(String.self, forKey: .conversationID) ?? ""
+        self.rootID = try container.decode(String.self, forKey: .rootID)
+        self.memberID = try container.decodeIfPresent(String.self, forKey: .memberID) ?? ""
+        self.following = try container.decodeIfPresent(Bool.self, forKey: .following) ?? true
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+            ?? container.decodeIfPresent(Date.self, forKey: .createdAt)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(conversationID, forKey: .conversationID)
+        try container.encode(rootID, forKey: .rootID)
+        try container.encode(memberID, forKey: .memberID)
+        try container.encode(following, forKey: .following)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 }
 

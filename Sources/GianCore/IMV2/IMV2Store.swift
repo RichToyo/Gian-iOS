@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -20,6 +21,18 @@ public enum IMV2AuthState: Sendable, Equatable {
     }
 }
 
+/// One push-notification tap to mirror into navigation. `id` changes on every
+/// tap so the same route opened twice still navigates.
+public struct IMV2DeepLinkRequest: Sendable, Equatable {
+    public let id: UUID
+    public let route: IMV2PushRoute
+
+    public init(id: UUID = UUID(), route: IMV2PushRoute) {
+        self.id = id
+        self.route = route
+    }
+}
+
 // MARK: - Main-Actor SwiftUI Store (Pure Slack Chat Model)
 
 /// SwiftUI-ready `@Observable` store for Gian-IM V2 (`channels`, `dms`, `threads`,
@@ -35,7 +48,26 @@ public final class IMV2Store {
     public private(set) var membersByID: [String: IMV2Member] = [:]
     public private(set) var conversationsByID: [String: IMV2Conversation] = [:]
     public private(set) var messagesByConversation: [String: [IMV2Message]] = [:]
+    /// Replies only (`root_id == R`), oldest first. The root itself is in `threadRootsByID`.
     public private(set) var threadMessagesByRoot: [String: [IMV2Message]] = [:]
+    /// Thread roots by ID, from `GET /v2/messages?root_id=` or `GET /v2/message`.
+    public private(set) var threadRootsByID: [String: IMV2Message] = [:]
+    /// Roots whose replies were fetched from the server this session: their
+    /// reply count is the live count of loaded replies.
+    public private(set) var loadedThreadRoots: Set<String> = []
+    /// Followed threads by root ID (`GET /v2/threads/follows`).
+    public private(set) var threadFollowsByRoot: [String: IMV2ThreadFollow] = [:]
+    /// Conversation members (`GET /v2/members`). Presence is not taken from here.
+    public private(set) var conversationMembersByConversation: [String: [IMV2ConversationMember]] = [:]
+    /// Messages fetched one by one (`GET /v2/message`) for Later and deep links.
+    public private(set) var fetchedMessagesByID: [String: IMV2Message] = [:]
+    /// The workspace display name from `GET /v1/me` (persisted for the next launch).
+    public private(set) var workspaceName: String?
+    /// Conversations whose read cursor was fetched from the server (or could
+    /// not be, offline) since launch: the "New" line is only placed after that.
+    public private(set) var syncedReadCursorConversations: Set<String> = []
+    /// Threads whose read cursor was fetched from the server since launch.
+    public private(set) var syncedThreadReadCursorRoots: Set<String> = []
     public private(set) var workingByConversation: [String: [IMV2WorkingIndicator]] = [:]
     public private(set) var readCursorByConversation: [String: Int64] = [:]
     public private(set) var threadReadCursorByRoot: [String: Int64] = [:]
@@ -47,6 +79,8 @@ public final class IMV2Store {
     public private(set) var selectedConversationID: String?
     public private(set) var activeThreadRootID: String?
     public private(set) var pendingDeepLinkRoute: IMV2PushRoute?
+    /// The last consumed push route, for the UI to mirror into navigation.
+    public private(set) var deepLinkRequest: IMV2DeepLinkRequest?
     public private(set) var lastError: IMV2APIError?
     public private(set) var lastEventSeq: Int64 = 0
 
@@ -129,6 +163,15 @@ public final class IMV2Store {
     @ObservationIgnored private var wsTask: Task<Void, Never>?
     @ObservationIgnored private var workingPruneTask: Task<Void, Never>?
     @ObservationIgnored private var lastRegisteredPushToken: (token: String, env: IMV2PushEnvironment, bundleID: String)?
+    /// Replies already counted into a not-loaded root's `replyCount` (created / deleted).
+    @ObservationIgnored private var countedReplyIDsByRoot: [String: Set<String>] = [:]
+    @ObservationIgnored private var countedDeletedReplyIDsByRoot: [String: Set<String>] = [:]
+    @ObservationIgnored private let attachmentCacheDirectory: URL?
+    @ObservationIgnored private let attachmentMemoryCache = NSCache<NSString, NSData>()
+    @ObservationIgnored private var attachmentDownloads: [String: Task<Data, Error>] = [:]
+    @ObservationIgnored private var messageFetches: [String: Task<IMV2Message?, Never>] = [:]
+    /// Parallel requests while hydrating conversations in `refreshAll()`.
+    @ObservationIgnored public var hydrationConcurrency = 4
 
     public init(
         credentialStore: any IMV2CredentialStore = KeychainIMV2CredentialStore(),
@@ -140,8 +183,11 @@ public final class IMV2Store {
         sleep: @escaping IMV2WebSocketClient.SleepHandler = { seconds in
             let nanos = UInt64(max(0, seconds) * 1_000_000_000)
             try await Task.sleep(nanoseconds: nanos)
-        }
+        },
+        attachmentCacheDirectory: URL? = IMV2Store.defaultAttachmentCacheDirectory()
     ) {
+        self.attachmentCacheDirectory = attachmentCacheDirectory
+        attachmentMemoryCache.totalCostLimit = 48 * 1024 * 1024
         self.credentialStore = credentialStore
         self.cache = cache
         self.transport = transport
@@ -150,6 +196,8 @@ public final class IMV2Store {
         self.now = now
         self.sleep = sleep
     }
+
+    public static let workspaceNameKey = "workspace_name"
 
     // MARK: - Lifecycle & Authentication
 
@@ -172,6 +220,9 @@ public final class IMV2Store {
 
         do {
             lastEventSeq = try await cache.loadLastEventSeq()
+            if let name = try await cache.loadMetadata(key: Self.workspaceNameKey), !name.isEmpty {
+                workspaceName = name
+            }
 
             let cachedMembers = try await cache.loadMembers()
             var memberMap: [String: IMV2Member] = [:]
@@ -301,6 +352,17 @@ public final class IMV2Store {
         conversationsByID = [:]
         messagesByConversation = [:]
         threadMessagesByRoot = [:]
+        threadRootsByID = [:]
+        loadedThreadRoots = []
+        threadFollowsByRoot = [:]
+        conversationMembersByConversation = [:]
+        fetchedMessagesByID = [:]
+        workspaceName = nil
+        syncedReadCursorConversations = []
+        syncedThreadReadCursorRoots = []
+        countedReplyIDsByRoot = [:]
+        countedDeletedReplyIDsByRoot = [:]
+        clearAttachmentCache()
         workingByConversation = [:]
         readCursorByConversation = [:]
         threadReadCursorByRoot = [:]
@@ -312,12 +374,18 @@ public final class IMV2Store {
         selectedConversationID = nil
         activeThreadRootID = nil
         pendingDeepLinkRoute = nil
+        deepLinkRequest = nil
         lastError = nil
         lastEventSeq = 0
     }
 
     // MARK: - Sync & Realtime
 
+    /// Pulls the directory, conversations and, for every active conversation
+    /// (bounded parallel), its members, latest main-timeline messages, read
+    /// cursor and saved items, plus thread follows and the latest event seq.
+    /// That feeds unread counts, DM previews, Activity, Threads and Later
+    /// without opening each conversation first.
     public func refreshAll() async {
         guard let client = activeClient() else { return }
         do {
@@ -332,7 +400,12 @@ public final class IMV2Store {
             let effectiveClient = apiClient ?? client
             currentMember = me.member
             membersByID[me.member.id] = me.member
+            if let name = me.workspaceName, !name.isEmpty {
+                workspaceName = name
+                if let cache { try? await cache.setMetadata(key: Self.workspaceNameKey, value: name) }
+            }
 
+            // Presence (`online`) comes from the V1 directory only.
             let directory = try await effectiveClient.listMembers(includeAvatars: false)
             var nextMembers = membersByID
             for member in directory {
@@ -361,6 +434,28 @@ public final class IMV2Store {
             if let cache {
                 try? await cache.upsertConversations(Array(nextConvs.values))
             }
+
+            let active = nextConvs.values.filter { !$0.isArchived }.map(\.id).sorted()
+            let hydrated = await Self.hydrate(
+                conversationIDs: active,
+                client: effectiveClient,
+                concurrency: max(1, hydrationConcurrency)
+            )
+            await applyHydration(hydrated)
+
+            if let follows = try? await effectiveClient.listThreadFollows() {
+                var map: [String: IMV2ThreadFollow] = [:]
+                for follow in follows where follow.following && !follow.rootID.isEmpty {
+                    map[follow.rootID] = follow
+                }
+                threadFollowsByRoot = map
+            }
+
+            if let latest = try? await effectiveClient.latestEventSeq(), latest > lastEventSeq {
+                lastEventSeq = latest
+                if let cache { try? await cache.setLastEventSeq(latest) }
+            }
+
             for convID in nextConvs.keys {
                 recomputeUnread(forConversation: convID)
             }
@@ -371,6 +466,115 @@ public final class IMV2Store {
             lastError = nil
         } catch {
             await handleError(error)
+        }
+    }
+
+    /// One conversation's hydration results; `nil` fields failed and keep the local state.
+    struct ConversationHydration: Sendable {
+        let conversationID: String
+        var members: [IMV2ConversationMember]?
+        var messages: [IMV2Message]?
+        var readCursor: IMV2ReadCursor?
+        var saved: [IMV2SavedItem]?
+        var authFailure: IMV2APIError?
+    }
+
+    /// Messages fetched per conversation while hydrating (the newest ones).
+    static let hydrationMessageLimit = 100
+
+    nonisolated private static func hydrate(
+        conversationIDs: [String],
+        client: IMV2APIClient,
+        concurrency: Int
+    ) async -> [ConversationHydration] {
+        await withTaskGroup(of: ConversationHydration.self) { group in
+            var results: [ConversationHydration] = []
+            var iterator = conversationIDs.makeIterator()
+            func addNext() -> Bool {
+                guard let convID = iterator.next() else { return false }
+                group.addTask { await hydrateOne(conversationID: convID, client: client) }
+                return true
+            }
+            for _ in 0..<concurrency {
+                if !addNext() { break }
+            }
+            while let result = await group.next() {
+                results.append(result)
+                _ = addNext()
+            }
+            return results
+        }
+    }
+
+    nonisolated private static func hydrateOne(conversationID: String, client: IMV2APIClient) async -> ConversationHydration {
+        var result = ConversationHydration(conversationID: conversationID)
+        func note(_ error: Error) {
+            if let apiError = error as? IMV2APIError, apiError.isPermanentAuthFailure {
+                result.authFailure = apiError
+            }
+        }
+        do { result.members = try await client.listConversationMembers(conversationID: conversationID) } catch { note(error) }
+        do {
+            result.messages = try await client.listMessages(conversationID: conversationID, rootID: nil, limit: hydrationMessageLimit)
+        } catch { note(error) }
+        do { result.readCursor = try await client.getReadCursor(conversationID: conversationID) } catch { note(error) }
+        do { result.saved = try await client.listLater(conversationID: conversationID) } catch { note(error) }
+        return result
+    }
+
+    private func applyHydration(_ results: [ConversationHydration]) async {
+        if let authFailure = results.compactMap(\.authFailure).first {
+            await tripAuthCircuitBreaker(authFailure)
+            return
+        }
+        var savedByConversation: [String: [IMV2SavedItem]] = [:]
+        var allMessages: [IMV2Message] = []
+        var cursors: [IMV2ReadCursor] = []
+        for result in results {
+            let convID = result.conversationID
+            if let members = result.members {
+                conversationMembersByConversation[convID] = members
+                if var conv = conversationsByID[convID] {
+                    let ids = members.map(\.actor.id)
+                    if !ids.isEmpty, Set(ids) != Set(conv.memberIDs) {
+                        conv.memberIDs = ids
+                        conversationsByID[convID] = conv
+                    }
+                }
+            }
+            if let messages = result.messages {
+                mergeMainMessages(messages, conversationID: convID)
+                // Roots seen in the timeline are also the thread roots.
+                for message in messages where !message.isThreadReply && message.replyCount > 0 {
+                    threadRootsByID[message.id] = message
+                }
+                allMessages.append(contentsOf: messages)
+                if let newest = messages.map(\.createdAt).max(), var conv = conversationsByID[convID] {
+                    conv.lastMessageAt = max(conv.lastMessageAt ?? newest, newest)
+                    conversationsByID[convID] = conv
+                }
+            }
+            if let cursor = result.readCursor {
+                readCursorByConversation[convID] = max(readCursorByConversation[convID] ?? 0, cursor.seq)
+                cursors.append(cursor)
+                syncedReadCursorConversations.insert(convID)
+            }
+            if let saved = result.saved {
+                savedByConversation[convID] = saved.filter { $0.memberID.isEmpty || $0.memberID == currentMemberID }
+            }
+            recomputeUnread(forConversation: convID)
+        }
+        if !savedByConversation.isEmpty {
+            var next = savedItems.filter { savedByConversation[$0.conversationID] == nil }
+            for items in savedByConversation.values {
+                next.append(contentsOf: items)
+            }
+            savedItems = next.sorted { $0.createdAt > $1.createdAt }
+        }
+        if let cache {
+            if !allMessages.isEmpty { try? await cache.upsertMessages(allMessages) }
+            for cursor in cursors { try? await cache.upsertReadCursor(cursor) }
+            if !savedByConversation.isEmpty { try? await cache.replaceSavedItems(savedItems) }
         }
     }
 
@@ -415,9 +619,13 @@ public final class IMV2Store {
 
     // MARK: - Navigation & Data Loading
 
-    public func selectConversation(_ conversationID: String?) async {
+    /// Selects a conversation and loads its timeline. `preserveThread` keeps
+    /// the open thread (a jump straight into another conversation's thread).
+    public func selectConversation(_ conversationID: String?, preserveThread: Bool = false) async {
         selectedConversationID = conversationID
-        activeThreadRootID = nil
+        if !preserveThread {
+            activeThreadRootID = nil
+        }
         guard let conversationID else { return }
         await loadConversationMessages(conversationID: conversationID)
     }
@@ -425,18 +633,38 @@ public final class IMV2Store {
     public func openThread(conversationID: String, rootID: String) async {
         selectedConversationID = conversationID
         activeThreadRootID = rootID
+        await loadThread(conversationID: conversationID, rootID: rootID)
+    }
 
-        if let cache, let cached = try? await cache.loadMessages(conversationID: conversationID, rootID: rootID), !cached.isEmpty {
-            threadMessagesByRoot[rootID] = Self.sortMessages(cached)
+    /// Fetches a thread without changing the selection.
+    ///
+    /// `GET /v2/messages?root_id=R` returns the root (`id == R`, no root) and
+    /// its replies (`root_id == R`): the root goes to `threadRootsByID` (and the
+    /// conversation timeline when loaded), only the replies to `threadMessagesByRoot`.
+    public func loadThread(conversationID: String, rootID: String) async {
+        if threadMessagesByRoot[rootID] == nil,
+           let cache, let cached = try? await cache.loadMessages(conversationID: conversationID, rootID: rootID), !cached.isEmpty {
+            threadMessagesByRoot[rootID] = Self.sortMessages(cached.filter { $0.rootID == rootID && $0.id != rootID })
             recomputeThreadUnread(forRoot: rootID)
         }
 
-        guard let client = activeClient() else { return }
+        guard let client = activeClient() else {
+            syncedThreadReadCursorRoots.insert(rootID)
+            return
+        }
         do {
-            let remoteReplies = try await client.listMessages(conversationID: conversationID, rootID: rootID)
-            mergeThreadMessages(remoteReplies, rootID: rootID)
+            let page = try await client.listMessages(conversationID: conversationID, rootID: rootID)
+            let split = Self.splitThreadPage(page, rootID: rootID)
+            if let root = split.root {
+                applyThreadRoot(root)
+            }
+            replaceThreadReplies(split.replies, rootID: rootID)
+            loadedThreadRoots.insert(rootID)
+            countedReplyIDsByRoot[rootID] = nil
+            countedDeletedReplyIDsByRoot[rootID] = nil
+            refreshRootReplyCount(conversationID: conversationID, rootID: rootID)
             if let cache {
-                try? await cache.upsertMessages(remoteReplies)
+                try? await cache.upsertMessages(page)
             }
             if let cursor = try? await client.getThreadReadCursor(conversationID: conversationID, rootID: rootID) {
                 threadReadCursorByRoot[rootID] = max(threadReadCursorByRoot[rootID] ?? 0, cursor.seq)
@@ -444,10 +672,121 @@ public final class IMV2Store {
                     try? await cache.upsertThreadReadCursor(cursor)
                 }
             }
+            syncedThreadReadCursorRoots.insert(rootID)
             recomputeThreadUnread(forRoot: rootID)
+            if threadRoot(conversationID: conversationID, rootID: rootID) == nil {
+                _ = await threadRootMessage(conversationID: conversationID, rootID: rootID)
+            }
         } catch {
+            syncedThreadReadCursorRoots.insert(rootID)
             await handleError(error)
         }
+    }
+
+    /// Splits a `root_id=R` page into the root and the replies whose `root_id` is R.
+    public nonisolated static func splitThreadPage(_ page: [IMV2Message], rootID: String) -> (root: IMV2Message?, replies: [IMV2Message]) {
+        let root = page.first { $0.id == rootID && !$0.isThreadReply }
+        let replies = page.filter { $0.id != rootID && $0.rootID == rootID }
+        return (root, replies)
+    }
+
+    /// The thread root if it is already known (timeline, thread page, or fetched).
+    public func threadRoot(conversationID: String, rootID: String) -> IMV2Message? {
+        if let main = messagesByConversation[conversationID]?.first(where: { $0.id == rootID }) {
+            return main
+        }
+        if let root = threadRootsByID[rootID] { return root }
+        if let fetched = fetchedMessagesByID[rootID], fetched.conversationID == conversationID { return fetched }
+        return nil
+    }
+
+    /// The thread root, fetched with `GET /v2/message` when it is not loaded
+    /// (deep links, threads older than the loaded timeline). `nil` when the
+    /// server doesn't have it either.
+    public func threadRootMessage(conversationID: String, rootID: String) async -> IMV2Message? {
+        if let known = threadRoot(conversationID: conversationID, rootID: rootID) {
+            return known
+        }
+        guard let fetched = await fetchMessage(conversationID: conversationID, messageID: rootID) else {
+            return nil
+        }
+        if !fetched.isThreadReply {
+            applyThreadRoot(fetched)
+        }
+        return fetched
+    }
+
+    /// A message from any loaded list, or fetched with `GET /v2/message`
+    /// (saved items older than the loaded timeline).
+    @discardableResult
+    public func hydrateMessage(conversationID: String, messageID: String) async -> IMV2Message? {
+        if let known = message(id: messageID, conversationID: conversationID) {
+            return known
+        }
+        return await fetchMessage(conversationID: conversationID, messageID: messageID)
+    }
+
+    /// Finds a message in the timeline, thread roots, loaded threads, or one-off fetches.
+    public func message(id: String, conversationID: String) -> IMV2Message? {
+        if let found = messagesByConversation[conversationID]?.first(where: { $0.id == id }) {
+            return found
+        }
+        if let root = threadRootsByID[id] { return root }
+        for replies in threadMessagesByRoot.values {
+            if let found = replies.first(where: { $0.id == id }) { return found }
+        }
+        return fetchedMessagesByID[id]
+    }
+
+    private func fetchMessage(conversationID: String, messageID: String) async -> IMV2Message? {
+        guard let client = activeClient() else { return nil }
+        let key = "\(conversationID)|\(messageID)"
+        if let running = messageFetches[key] {
+            return await running.value
+        }
+        let task = Task<IMV2Message?, Never> {
+            do {
+                return try await client.getMessage(conversationID: conversationID, messageID: messageID)
+            } catch {
+                await self.handleError(error)
+                return nil
+            }
+        }
+        messageFetches[key] = task
+        let result = await task.value
+        messageFetches[key] = nil
+        if let result {
+            fetchedMessagesByID[result.id] = result
+            if let cache { try? await cache.upsertMessage(result) }
+        }
+        return result
+    }
+
+    private func applyThreadRoot(_ root: IMV2Message) {
+        var merged = root
+        merged.deliveryState = .sent
+        threadRootsByID[root.id] = merged
+        if var main = messagesByConversation[root.conversationID], merged.isVisibleInMainTimeline {
+            replaceOrAppend(&main, message: merged)
+            messagesByConversation[root.conversationID] = Self.sortMessages(main)
+        }
+    }
+
+    /// Replaces a thread's replies with the server page, keeping local sends
+    /// that are still pending or failed.
+    private func replaceThreadReplies(_ replies: [IMV2Message], rootID: String) {
+        var list = replies.map { reply -> IMV2Message in
+            var copy = reply
+            copy.deliveryState = .sent
+            return copy
+        }
+        let serverClientIDs = Set(replies.map(\.clientMsgID).filter { !$0.isEmpty })
+        for local in threadMessagesByRoot[rootID] ?? [] where local.deliveryState != .sent {
+            if local.clientMsgID.isEmpty || !serverClientIDs.contains(local.clientMsgID) {
+                list.append(local)
+            }
+        }
+        threadMessagesByRoot[rootID] = Self.sortMessages(list)
     }
 
     public func closeThread() {
@@ -460,7 +799,10 @@ public final class IMV2Store {
             recomputeUnread(forConversation: conversationID)
         }
 
-        guard let client = activeClient() else { return }
+        guard let client = activeClient() else {
+            syncedReadCursorConversations.insert(conversationID)
+            return
+        }
         do {
             let remote = try await client.listMessages(conversationID: conversationID, rootID: nil)
             mergeMainMessages(remote, conversationID: conversationID)
@@ -473,12 +815,14 @@ public final class IMV2Store {
                     try? await cache.upsertReadCursor(cursor)
                 }
             }
+            syncedReadCursorConversations.insert(conversationID)
             if let working = try? await client.listWorking(conversationID: conversationID) {
                 workingByConversation[conversationID] = working.filter { $0.isActive(at: now()) }
                 scheduleWorkingPruneIfNeeded()
             }
             recomputeUnread(forConversation: conversationID)
         } catch {
+            syncedReadCursorConversations.insert(conversationID)
             await handleError(error)
         }
     }
@@ -530,7 +874,7 @@ public final class IMV2Store {
                 attachmentIDs: attachmentIDs,
                 clientMsgID: resolvedClientMsgID
             )
-            reconcileConfirmedMessage(confirmed)
+            reconcileConfirmedMessage(confirmed, replyChange: .created)
             if let cache {
                 try? await cache.upsertMessage(confirmed)
             }
@@ -565,11 +909,17 @@ public final class IMV2Store {
         }
         do {
             try await client.deleteMessage(conversationID: conversationID, messageID: messageID)
+            var deletedReply: IMV2Message?
             updateExistingMessage(conversationID: conversationID, messageID: messageID) { msg in
                 msg.body = ""
                 msg.mentions = []
                 msg.attachments = []
                 msg.deletedAt = now()
+                if msg.isThreadReply { deletedReply = msg }
+            }
+            if let deletedReply, let rootID = deletedReply.rootID {
+                applyReplyCountChange(.deleted, reply: deletedReply, rootID: rootID)
+                recomputeThreadUnread(forRoot: rootID)
             }
             recomputeUnread(forConversation: conversationID)
         } catch {
@@ -701,7 +1051,8 @@ public final class IMV2Store {
             throw IMV2APIError.unauthorized(code: nil, message: "Not signed in.")
         }
         do {
-            let conv = try await client.createChannel(name: name, topic: topic, discoverable: discoverable, memberIDs: memberIDs)
+            let members = memberIDs.map { IMV2Actor(kind: actorKind(forMemberID: $0), id: $0) }
+            let conv = try await client.createChannel(name: name, topic: topic, discoverable: discoverable, members: members)
             conversationsByID[conv.id] = conv
             if let cache { try? await cache.upsertConversations([conv]) }
             return conv
@@ -772,6 +1123,151 @@ public final class IMV2Store {
         }
     }
 
+    /// Marks a saved item done (Later > Completed) or reopens it. `itemID` is `IMV2SavedItem.id`.
+    public func setLaterDone(itemID: String, done: Bool) async throws {
+        guard let client = activeClient() else {
+            throw IMV2APIError.unauthorized(code: nil, message: "Not signed in.")
+        }
+        guard let index = savedItems.firstIndex(where: { $0.id == itemID }) else {
+            throw IMV2APIError.notFound(message: "That saved item is gone.")
+        }
+        let item = savedItems[index]
+        let previous = item.done
+        savedItems[index].done = done
+        do {
+            try await client.setLaterDone(conversationID: item.conversationID, messageID: item.messageID, done: done)
+            if let cache { try? await cache.replaceSavedItems(savedItems) }
+        } catch {
+            if let idx = savedItems.firstIndex(where: { $0.id == itemID }) {
+                savedItems[idx].done = previous
+            }
+            await handleError(error)
+            throw mapError(error)
+        }
+    }
+
+    // MARK: - Thread Follows
+
+    public func isFollowingThread(rootID: String) -> Bool {
+        threadFollowsByRoot[rootID]?.following == true
+    }
+
+    /// Follows or unfollows a thread (`POST /v2/threads/follow`), optimistically.
+    public func setThreadFollow(conversationID: String, rootID: String, following: Bool) async throws {
+        guard let client = activeClient() else {
+            throw IMV2APIError.unauthorized(code: nil, message: "Not signed in.")
+        }
+        let previous = threadFollowsByRoot[rootID]
+        if following {
+            threadFollowsByRoot[rootID] = IMV2ThreadFollow(
+                conversationID: conversationID,
+                rootID: rootID,
+                memberID: client.credentials.memberID,
+                following: true,
+                updatedAt: now()
+            )
+        } else {
+            threadFollowsByRoot.removeValue(forKey: rootID)
+        }
+        do {
+            try await client.followThread(conversationID: conversationID, rootID: rootID, following: following)
+        } catch {
+            threadFollowsByRoot[rootID] = previous
+            await handleError(error)
+            throw mapError(error)
+        }
+    }
+
+    // MARK: - Attachments
+
+    /// Attachment bytes, from memory, then disk, then `GET /v2/attachments/download`.
+    public func attachmentData(conversationID: String, attachmentID: String) async throws -> Data {
+        let key = attachmentID as NSString
+        if let cached = attachmentMemoryCache.object(forKey: key) {
+            return cached as Data
+        }
+        if let url = attachmentFileURL(attachmentID), let onDisk = try? Data(contentsOf: url) {
+            attachmentMemoryCache.setObject(onDisk as NSData, forKey: key, cost: onDisk.count)
+            return onDisk
+        }
+        if let running = attachmentDownloads[attachmentID] {
+            return try await running.value
+        }
+        guard let client = activeClient() else {
+            throw IMV2APIError.unauthorized(code: nil, message: "Not signed in.")
+        }
+        let task = Task<Data, Error> {
+            try await client.downloadAttachment(conversationID: conversationID, attachmentID: attachmentID).data
+        }
+        attachmentDownloads[attachmentID] = task
+        defer { attachmentDownloads[attachmentID] = nil }
+        do {
+            let data = try await task.value
+            storeAttachment(data, attachmentID: attachmentID)
+            return data
+        } catch {
+            await handleError(error)
+            throw mapError(error)
+        }
+    }
+
+    /// Uploads a file for the next message (`POST /v2/attachments/upload`) and
+    /// keeps its bytes in the cache so the sent message shows it at once.
+    public func uploadAttachment(
+        conversationID: String,
+        filename: String,
+        contentType: String,
+        data: Data
+    ) async throws -> IMV2Attachment {
+        guard let client = activeClient() else {
+            throw IMV2APIError.unauthorized(code: nil, message: "Not signed in.")
+        }
+        do {
+            var attachment = try await client.uploadAttachment(
+                conversationID: conversationID,
+                filename: filename,
+                contentType: contentType,
+                data: data
+            )
+            if attachment.name.isEmpty { attachment.name = filename }
+            if attachment.contentType.isEmpty { attachment.contentType = contentType }
+            if attachment.size <= 0 { attachment.size = Int64(data.count) }
+            storeAttachment(data, attachmentID: attachment.id)
+            return attachment
+        } catch {
+            await handleError(error)
+            throw mapError(error)
+        }
+    }
+
+    /// `Caches/imv2-attachments` (purgeable by the system).
+    public nonisolated static func defaultAttachmentCacheDirectory() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("imv2-attachments", isDirectory: true)
+    }
+
+    private func storeAttachment(_ data: Data, attachmentID: String) {
+        attachmentMemoryCache.setObject(data as NSData, forKey: attachmentID as NSString, cost: data.count)
+        guard let url = attachmentFileURL(attachmentID) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private func attachmentFileURL(_ attachmentID: String) -> URL? {
+        guard let attachmentCacheDirectory, !attachmentID.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(attachmentID.utf8)).map { String(format: "%02x", $0) }.joined()
+        return attachmentCacheDirectory.appendingPathComponent(digest, isDirectory: false)
+    }
+
+    private func clearAttachmentCache() {
+        attachmentMemoryCache.removeAllObjects()
+        for task in attachmentDownloads.values { task.cancel() }
+        attachmentDownloads = [:]
+        if let attachmentCacheDirectory {
+            try? FileManager.default.removeItem(at: attachmentCacheDirectory)
+        }
+    }
+
     public func setPin(conversationID: String, messageID: String, pinned: Bool) async throws {
         guard let client = activeClient() else {
             throw IMV2APIError.unauthorized(code: nil, message: "Not signed in.")
@@ -813,14 +1309,22 @@ public final class IMV2Store {
         return route
     }
 
-    public func consumePendingDeepLinkRoute() async {
-        guard let route = pendingDeepLinkRoute else { return }
+    /// Opens the pending push route (its thread or conversation) and publishes
+    /// it as `deepLinkRequest` so the UI navigates there.
+    @discardableResult
+    public func consumePendingDeepLinkRoute() async -> IMV2PushRoute? {
+        guard let route = pendingDeepLinkRoute else { return nil }
         pendingDeepLinkRoute = nil
+        deepLinkRequest = IMV2DeepLinkRequest(route: route)
         if let rootID = route.rootID, !rootID.isEmpty {
+            if selectedConversationID != route.conversationID {
+                await selectConversation(route.conversationID, preserveThread: true)
+            }
             await openThread(conversationID: route.conversationID, rootID: rootID)
         } else {
             await selectConversation(route.conversationID)
         }
+        return route
     }
 
     public func registerDevicePushToken(
@@ -856,7 +1360,7 @@ public final class IMV2Store {
             }
 
         case .messageCreated(_, let message):
-            reconcileConfirmedMessage(message)
+            reconcileConfirmedMessage(message, replyChange: .created)
             if let cache {
                 try? await cache.upsertMessage(message)
             }
@@ -875,7 +1379,7 @@ public final class IMV2Store {
             tombstone.body = ""
             tombstone.mentions = []
             tombstone.attachments = []
-            reconcileConfirmedMessage(tombstone)
+            reconcileConfirmedMessage(tombstone, replyChange: .deleted)
             if let cache {
                 try? await cache.upsertMessage(tombstone)
             }
@@ -923,10 +1427,12 @@ public final class IMV2Store {
                 conversationsByID[convID] = conv
                 if let cache { try? await cache.upsertConversations([conv]) }
             }
-            if var existing = membersByID[convMember.actor.id] {
-                existing.online = convMember.online
-                membersByID[convMember.actor.id] = existing
-            }
+            // Presence comes from `GET /v1/members` only: a V2 member event
+            // carries `online: false` for everyone and must not clear it.
+            var members = conversationMembersByConversation[convID] ?? []
+            members.removeAll { $0.actor.id == convMember.actor.id }
+            members.append(convMember)
+            conversationMembersByConversation[convID] = members
 
         case .memberRemoved(_, let convID, let convMember):
             if convMember.actor.id == currentMemberID {
@@ -935,6 +1441,7 @@ public final class IMV2Store {
                 unreadCountByConversation.removeValue(forKey: convID)
                 if let cache { try? await cache.deleteConversation(id: convID) }
             } else if var conv = conversationsByID[convID] {
+                conversationMembersByConversation[convID]?.removeAll { $0.actor.id == convMember.actor.id }
                 conv.memberIDs.removeAll { $0 == convMember.actor.id }
                 conversationsByID[convID] = conv
                 if let cache { try? await cache.upsertConversations([conv]) }
@@ -1042,7 +1549,14 @@ public final class IMV2Store {
         }
     }
 
-    private func reconcileConfirmedMessage(_ message: IMV2Message) {
+    /// How a confirmed message changes its thread root's reply count.
+    enum ReplyCountChange {
+        case none
+        case created
+        case deleted
+    }
+
+    private func reconcileConfirmedMessage(_ message: IMV2Message, replyChange: ReplyCountChange = .none) {
         var confirmed = message
         confirmed.deliveryState = .sent
 
@@ -1051,16 +1565,30 @@ public final class IMV2Store {
             replaceOrAppend(&main, message: confirmed)
             messagesByConversation[confirmed.conversationID] = Self.sortMessages(main)
         }
+        if threadRootsByID[confirmed.id] != nil {
+            threadRootsByID[confirmed.id] = confirmed
+        }
+        if fetchedMessagesByID[confirmed.id] != nil {
+            fetchedMessagesByID[confirmed.id] = confirmed
+        }
 
         if let rootID = confirmed.rootID, !rootID.isEmpty {
+            let wasKnown = threadMessagesByRoot[rootID]?.contains(where: { $0.id == confirmed.id }) == true
             var replies = threadMessagesByRoot[rootID] ?? []
             replaceOrAppend(&replies, message: confirmed)
             threadMessagesByRoot[rootID] = Self.sortMessages(replies)
-            updateParentThreadSummary(conversationID: confirmed.conversationID, rootID: rootID, latestReply: confirmed)
+            switch replyChange {
+            case .created where !wasKnown:
+                applyReplyCountChange(.created, reply: confirmed, rootID: rootID)
+            case .deleted:
+                applyReplyCountChange(.deleted, reply: confirmed, rootID: rootID)
+            default:
+                refreshRootReplyCount(conversationID: confirmed.conversationID, rootID: rootID)
+            }
             recomputeThreadUnread(forRoot: rootID)
         }
 
-        if var conv = conversationsByID[confirmed.conversationID] {
+        if var conv = conversationsByID[confirmed.conversationID], !confirmed.isDeleted {
             if let existing = conv.lastMessageAt {
                 conv.lastMessageAt = max(existing, confirmed.createdAt)
             } else {
@@ -1072,21 +1600,65 @@ public final class IMV2Store {
         recomputeUnread(forConversation: confirmed.conversationID)
     }
 
-    private func updateParentThreadSummary(conversationID: String, rootID: String, latestReply: IMV2Message) {
-        guard var main = messagesByConversation[conversationID],
-              let idx = main.firstIndex(where: { $0.id == rootID }) else { return }
-        let liveReplies = (threadMessagesByRoot[rootID] ?? []).filter { !$0.isDeleted && $0.deliveryState == .sent }
-        var root = main[idx]
-        root.replyCount = max(root.replyCount, liveReplies.count)
-        if !latestReply.isDeleted {
-            if let prev = root.lastReplyAt {
-                root.lastReplyAt = max(prev, latestReply.createdAt)
-            } else {
-                root.lastReplyAt = latestReply.createdAt
+    /// Keeps a root's `replyCount` right:
+    /// - loaded thread: the live count of loaded replies;
+    /// - not loaded: +1 per confirmed new reply and −1 per deleted one
+    ///   (each reply ID counted once, never below 0).
+    private func applyReplyCountChange(_ change: ReplyCountChange, reply: IMV2Message, rootID: String) {
+        let conversationID = reply.conversationID
+        if loadedThreadRoots.contains(rootID) {
+            refreshRootReplyCount(conversationID: conversationID, rootID: rootID, latestReply: reply)
+            return
+        }
+        var delta = 0
+        switch change {
+        case .created:
+            guard reply.deliveryState == .sent || reply.seq > 0, !reply.isDeleted else { break }
+            if countedReplyIDsByRoot[rootID, default: []].insert(reply.id).inserted {
+                delta = 1
+            }
+        case .deleted:
+            if countedDeletedReplyIDsByRoot[rootID, default: []].insert(reply.id).inserted {
+                delta = -1
+            }
+        case .none:
+            break
+        }
+        mutateRoot(conversationID: conversationID, rootID: rootID) { root in
+            root.replyCount = max(0, root.replyCount + delta)
+            if change == .created, !reply.isDeleted {
+                root.lastReplyAt = max(root.lastReplyAt ?? reply.createdAt, reply.createdAt)
             }
         }
-        main[idx] = root
-        messagesByConversation[conversationID] = main
+    }
+
+    /// For a loaded thread, sets the root's count to the live reply count.
+    private func refreshRootReplyCount(conversationID: String, rootID: String, latestReply: IMV2Message? = nil) {
+        guard loadedThreadRoots.contains(rootID) else { return }
+        let live = (threadMessagesByRoot[rootID] ?? []).filter { !$0.isDeleted && $0.deliveryState == .sent && $0.rootID == rootID }
+        let latest = live.map(\.createdAt).max()
+        mutateRoot(conversationID: conversationID, rootID: rootID) { root in
+            root.replyCount = live.count
+            if let latest {
+                root.lastReplyAt = max(root.lastReplyAt ?? latest, latest)
+            }
+        }
+    }
+
+    private func mutateRoot(conversationID: String, rootID: String, _ mutate: (inout IMV2Message) -> Void) {
+        if var main = messagesByConversation[conversationID],
+           let idx = main.firstIndex(where: { $0.id == rootID }) {
+            mutate(&main[idx])
+            messagesByConversation[conversationID] = main
+        }
+        if var root = threadRootsByID[rootID] {
+            mutate(&root)
+            threadRootsByID[rootID] = root
+        }
+        if var fetched = fetchedMessagesByID[rootID] {
+            mutate(&fetched)
+            fetchedMessagesByID[rootID] = fetched
+        }
     }
 
     private func markOptimisticFailed(conversationID: String, rootID: String?, clientMsgID: String) {
@@ -1127,16 +1699,14 @@ public final class IMV2Store {
         var list = messagesByConversation[conversationID] ?? []
         for msg in remote where msg.isVisibleInMainTimeline {
             replaceOrAppend(&list, message: msg)
+            if threadRootsByID[msg.id] != nil {
+                threadRootsByID[msg.id] = msg
+            }
         }
         messagesByConversation[conversationID] = Self.sortMessages(list)
-    }
-
-    private func mergeThreadMessages(_ remote: [IMV2Message], rootID: String) {
-        var list = threadMessagesByRoot[rootID] ?? []
-        for msg in remote {
-            replaceOrAppend(&list, message: msg)
+        for msg in remote where loadedThreadRoots.contains(msg.id) {
+            refreshRootReplyCount(conversationID: conversationID, rootID: msg.id)
         }
-        threadMessagesByRoot[rootID] = Self.sortMessages(list)
     }
 
     private func replaceOrAppend(_ list: inout [IMV2Message], message: IMV2Message) {
@@ -1198,6 +1768,11 @@ public final class IMV2Store {
     }
 
     // MARK: - Auth Circuit Breaker & Error Mapping
+
+    /// `.bot` for directory bots, otherwise `.human`.
+    func actorKind(forMemberID memberID: String) -> IMV2ActorKind {
+        membersByID[memberID]?.isBot == true ? .bot : .human
+    }
 
     private func activeClient() -> IMV2APIClient? {
         guard case .authenticated = authState else { return nil }

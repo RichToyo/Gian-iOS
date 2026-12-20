@@ -66,7 +66,14 @@ private final class MockWebSocketTask: IMV2WebSocketTaskProtocol, @unchecked Sen
         self.httpResponse = httpResponse
     }
 
+    /// When set, the upgrade "fails" before `didOpenWithProtocol`.
+    var openError: Error?
+
     func resume() {}
+
+    func waitUntilOpen() async throws {
+        if let openError { throw openError }
+    }
 
     func receive() async throws -> IMV2WebSocketFrame {
         let next: Step? = {
@@ -1051,5 +1058,666 @@ struct IMV2StoreTests {
         #expect(try await cache.loadConversations().isEmpty)
         #expect(try await cache.loadAllDrafts().isEmpty)
         #expect(transport.requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == "/v1/devices/push-token" })
+    }
+}
+
+
+// MARK: - P0 Audit Fixes (Thread Split, Reply Counts, Presence, Hydration, Push, Attachments, Later)
+
+private let p0ISO = "2026-12-20T04:00:00.000Z"
+
+/// A lock-guarded value the mock transport's handler can read and change.
+private final class P0Box<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func get() -> Value { lock.withLock { value } }
+    func update<R>(_ body: (inout Value) -> R) -> R { lock.withLock { body(&value) } }
+}
+
+private func p0Message(
+    _ id: String,
+    conv: String = "conv_1",
+    seq: Int64,
+    root: String = "",
+    sender: String = "bot_pa",
+    kind: String = "bot",
+    body: String = "text",
+    replyCount: Int = 0,
+    alsoSend: Bool = false
+) -> [String: Any] {
+    var json: [String: Any] = [
+        "id": id, "client_msg_id": "c_\(id)", "conversation_id": conv,
+        "sender": ["kind": kind, "id": sender], "body": body, "root_id": root,
+        "also_send": alsoSend, "seq": seq, "created_at": p0ISO,
+    ]
+    if replyCount > 0 { json["reply_count"] = replyCount }
+    return json
+}
+
+private func p0Conversation(_ id: String, name: String = "general", kind: String = "channel") -> [String: Any] {
+    ["id": id, "company_id": "co_toyo", "kind": kind, "name": name, "topic": "", "discoverable": true,
+     "archived": false, "created_at": p0ISO, "updated_at": p0ISO]
+}
+
+private func p0Member(_ id: String, kind: String = "human", online: Bool = false) -> [String: Any] {
+    ["id": id, "kind": kind, "handle": id, "display_name": id.uppercased(), "status": "active", "online": online]
+}
+
+private func p0Query(_ request: URLRequest, _ name: String) -> String? {
+    URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
+}
+
+private func p0Decode(_ json: [String: Any]) throws -> IMV2Message {
+    try IMV2JSON.makeDecoder().decode(IMV2Message.self, from: JSONSerialization.data(withJSONObject: json))
+}
+
+@MainActor
+struct IMV2P0StoreTests {
+    private func makeStore(
+        memberID: String = "mem_toyo",
+        attachmentDir: URL? = nil,
+        handler: @escaping MockIMV2HTTPTransport.Handler
+    ) async -> (IMV2Store, MockIMV2HTTPTransport) {
+        let (creds, _) = makeTestCredentials(memberID: memberID)
+        let transport = MockIMV2HTTPTransport(handler: handler)
+        let store = IMV2Store(
+            credentialStore: InMemoryIMV2CredentialStore(initial: creds),
+            transport: transport,
+            sleep: { _ in },
+            attachmentCacheDirectory: attachmentDir
+        )
+        await store.bootstrapFromCache()
+        return (store, transport)
+    }
+
+    // P0.1 - thread split
+
+    @Test func openThreadSplitsRootFromRepliesAndMergesRootIntoLoadedTimeline() async throws {
+        let (store, _) = await makeStore { req in
+            if req.url?.path == "/v2/messages", p0Query(req, "root_id") == "root_1" {
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    p0Message("root_1", seq: 5, body: "Root (edited)", replyCount: 9),
+                    p0Message("r_1", seq: 6, root: "root_1"),
+                    p0Message("r_2", seq: 7, root: "root_1", sender: "mem_toyo", kind: "human"),
+                    p0Message("r_other", seq: 8, root: "root_2"),
+                ])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: 404, body: ["code": "not_found", "message": "nope"])
+        }
+        let staleRoot = try p0Decode(p0Message("root_1", seq: 5, body: "Root", replyCount: 1))
+        await store.applyRealtimeEvent(.messageCreated(seq: 1, message: staleRoot))
+
+        await store.openThread(conversationID: "conv_1", rootID: "root_1")
+
+        #expect(store.threadMessagesByRoot["root_1"]?.map(\.id) == ["r_1", "r_2"])
+        #expect(store.threadRootsByID["root_1"]?.body == "Root (edited)")
+        #expect(store.loadedThreadRoots.contains("root_1"))
+        let mainRoot = try #require(store.messagesByConversation["conv_1"]?.first { $0.id == "root_1" })
+        #expect(mainRoot.body == "Root (edited)")
+        #expect(mainRoot.replyCount == 2, "A loaded thread counts its live replies, not the root")
+        #expect(store.threadUnreadCountByRoot["root_1"] == 1)
+        #expect(store.messagesByConversation["conv_1"]?.count == 1)
+    }
+
+    @Test func threadRootMessageFallsBackToGetMessageAndNeverHangs() async throws {
+        let (store, transport) = await makeStore { req in
+            switch (req.url?.path, p0Query(req, "message_id")) {
+            case ("/v2/message", "root_old"):
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: p0Message("root_old", conv: "conv_9", seq: 3, body: "Old root", replyCount: 4))
+            case ("/v2/message", _):
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: 404, body: ["code": "not_found", "message": "gone"])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+            }
+        }
+        let root = await store.threadRootMessage(conversationID: "conv_9", rootID: "root_old")
+        #expect(root?.body == "Old root")
+        #expect(store.threadRoot(conversationID: "conv_9", rootID: "root_old")?.replyCount == 4)
+        let fetches = transport.requests.filter { $0.url?.path == "/v2/message" }
+        #expect(fetches.count == 1)
+        #expect(p0Query(fetches[0], "conversation_id") == "conv_9")
+
+        // Known now: no second request.
+        _ = await store.threadRootMessage(conversationID: "conv_9", rootID: "root_old")
+        #expect(transport.requests.filter { $0.url?.path == "/v2/message" }.count == 1)
+
+        // Missing on the server too: returns nil instead of waiting forever.
+        let missing = await store.threadRootMessage(conversationID: "conv_9", rootID: "root_missing")
+        #expect(missing == nil)
+    }
+
+    // P0.2 - reply counts
+
+    @Test func unloadedThreadCountsConfirmedRepliesOnceAndNeverBelowZero() async throws {
+        let (store, _) = await makeStore { req in
+            try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        await store.applyRealtimeEvent(.messageCreated(seq: 1, message: try p0Decode(p0Message("root", seq: 1, replyCount: 3))))
+        func count() -> Int? { store.messagesByConversation["conv_1"]?.first { $0.id == "root" }?.replyCount }
+        #expect(count() == 3)
+
+        let reply = try p0Decode(p0Message("r_new", seq: 2, root: "root"))
+        await store.applyRealtimeEvent(.messageCreated(seq: 2, message: reply))
+        #expect(count() == 4)
+        await store.applyRealtimeEvent(.messageCreated(seq: 3, message: reply))
+        #expect(count() == 4, "A duplicate created event is counted once")
+
+        var edited = reply
+        edited.body = "edited"
+        await store.applyRealtimeEvent(.messageUpdated(seq: 4, message: edited))
+        #expect(count() == 4, "Edits don't change the count")
+
+        await store.applyRealtimeEvent(.messageDeleted(seq: 5, message: reply))
+        #expect(count() == 3)
+        await store.applyRealtimeEvent(.messageDeleted(seq: 6, message: reply))
+        #expect(count() == 3, "A duplicate deleted event is counted once")
+
+        for (index, id) in ["x1", "x2", "x3", "x4"].enumerated() {
+            await store.applyRealtimeEvent(.messageDeleted(seq: Int64(7 + index), message: try p0Decode(p0Message(id, seq: Int64(20 + index), root: "root"))))
+        }
+        #expect(count() == 0, "Never below zero")
+        #expect(store.loadedThreadRoots.isEmpty)
+    }
+
+    @Test func loadedThreadUsesLiveReplyCount() async throws {
+        let (store, _) = await makeStore { req in
+            if req.url?.path == "/v2/messages", p0Query(req, "root_id") == "root" {
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    p0Message("root", seq: 1, replyCount: 7),
+                    p0Message("r1", seq: 2, root: "root"),
+                ])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        await store.applyRealtimeEvent(.messageCreated(seq: 1, message: try p0Decode(p0Message("root", seq: 1, replyCount: 7))))
+        await store.loadThread(conversationID: "conv_1", rootID: "root")
+        func count() -> Int? { store.messagesByConversation["conv_1"]?.first { $0.id == "root" }?.replyCount }
+        #expect(count() == 1)
+
+        let r2 = try p0Decode(p0Message("r2", seq: 3, root: "root"))
+        await store.applyRealtimeEvent(.messageCreated(seq: 3, message: r2))
+        await store.applyRealtimeEvent(.messageCreated(seq: 4, message: r2))
+        #expect(count() == 2)
+        await store.applyRealtimeEvent(.messageDeleted(seq: 5, message: r2))
+        #expect(count() == 1)
+        #expect(store.threadRootsByID["root"]?.replyCount == 1)
+    }
+
+    // P0.3 - presence
+
+    @Test func v2MemberUpdatedNeverClearsDirectoryPresence() async throws {
+        let (store, _) = await makeStore { req in
+            switch req.url?.path {
+            case "/v1/me":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    "company_id": "co_toyo", "member": p0Member("mem_toyo", online: true),
+                    "device": ["id": "dev_ios_1", "member_id": "mem_toyo", "device_label": "Duo", "platform": "ios", "public_key": "k", "status": "active"],
+                ])
+            case "/v1/members":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["members": [p0Member("bot_pa", kind: "bot", online: true)]])
+            case "/v2/conversations":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [p0Conversation("conv_1")])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+            }
+        }
+        await store.refreshAll()
+        #expect(store.membersByID["bot_pa"]?.online == true)
+
+        let event = IMV2ConversationMember(actor: IMV2Actor(kind: .bot, id: "bot_pa"), role: .member, online: false)
+        await store.applyRealtimeEvent(.memberUpdated(seq: 50, conversationID: "conv_1", member: event))
+        #expect(store.membersByID["bot_pa"]?.online == true)
+        #expect(store.conversationsByID["conv_1"]?.memberIDs.contains("bot_pa") == true)
+        #expect(store.conversationMembersByConversation["conv_1"]?.contains { $0.id == "bot_pa" } == true)
+    }
+
+    // P0.4 - actor kinds
+
+    @Test func createChannelAddsBotsAsBotsAndPeopleAsHumans() async throws {
+        let (store, transport) = await makeStore { req in
+            switch req.url?.path {
+            case "/v1/me":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: 500, body: ["code": "x", "message": "skip"])
+            case "/v2/conversations/create":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: p0Conversation("conv_new", name: "launch"))
+            case "/v2/members/upsert":
+                let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+                let member = body?["member"] as? [String: Any]
+                let actor = member?["actor"] as? [String: Any]
+                if actor?["id"] as? String == "bot_pa", actor?["kind"] as? String != "bot" {
+                    return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: 409, body: ["code": "conflict", "message": "kind mismatch"])
+                }
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["ok": true])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+            }
+        }
+        await store.applyRealtimeEvent(.directoryMemberUpdated(seq: 1, member: IMV2Member(id: "bot_pa", kind: .bot, handle: "pa", displayName: "PA Bot")))
+        await store.applyRealtimeEvent(.directoryMemberUpdated(seq: 2, member: IMV2Member(id: "mem_ann", kind: .human, handle: "ann", displayName: "Ann")))
+
+        let conv = try await store.createChannel(name: "launch", memberIDs: ["bot_pa", "mem_ann"])
+        #expect(conv.id == "conv_new")
+        let kinds = transport.requests.filter { $0.url?.path == "/v2/members/upsert" }.compactMap { req -> String? in
+            let body = try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+            let actor = (body?["member"] as? [String: Any])?["actor"] as? [String: Any]
+            return "\(actor?["id"] as? String ?? ""):\(actor?["kind"] as? String ?? "")"
+        }
+        #expect(kinds == ["bot_pa:bot", "mem_ann:human"])
+    }
+
+    // P0.5 - refresh hydration
+
+    @Test func refreshAllHydratesEveryActiveConversationInBoundedParallel() async throws {
+        let inFlight = P0Box((now: 0, max: 0))
+        let convIDs = ["conv_a", "conv_b", "conv_c", "conv_d", "conv_e"]
+        let (store, transport) = await makeStore { req in
+            let path = req.url?.path ?? ""
+            let conv = p0Query(req, "conversation_id") ?? ""
+            let perConversation = ["/v2/members", "/v2/messages", "/v2/read", "/v2/later"].contains(path)
+            if perConversation {
+                inFlight.update { $0.now += 1; $0.max = max($0.max, $0.now) }
+                Thread.sleep(forTimeInterval: 0.01)
+                inFlight.update { $0.now -= 1 }
+            }
+            switch path {
+            case "/v1/me":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    "company_id": "co_toyo", "company": ["name": "Example Works"],
+                    "member": p0Member("mem_toyo"),
+                    "device": ["id": "dev_ios_1", "member_id": "mem_toyo", "device_label": "Duo", "platform": "ios", "public_key": "k", "status": "active"],
+                ])
+            case "/v1/members":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["members": [p0Member("bot_pa", kind: "bot", online: true)]])
+            case "/v2/conversations":
+                var list = convIDs.map { p0Conversation($0, name: $0) }
+                var archived = p0Conversation("conv_old", name: "old")
+                archived["archived"] = true
+                list.append(archived)
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: list)
+            case "/v2/members":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    ["actor": ["kind": "human", "id": "mem_toyo"], "role": "owner", "online": false],
+                    ["actor": ["kind": "bot", "id": "bot_pa"], "role": "member", "online": false],
+                ])
+            case "/v2/messages":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    p0Message("\(conv)_1", conv: conv, seq: 1, body: "hello", replyCount: 2),
+                    p0Message("\(conv)_2", conv: conv, seq: 2, body: "latest"),
+                ])
+            case "/v2/read":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["conversation_id": conv, "member_id": "mem_toyo", "seq": 1])
+            case "/v2/later":
+                let items: [[String: Any]] = conv == "conv_b"
+                    ? [["conversation_id": conv, "message_id": "conv_b_1", "member_id": "mem_toyo", "done": false, "created_at": p0ISO]]
+                    : []
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: items)
+            case "/v2/threads/follows":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    "follows": [["conversation_id": "conv_a", "root_id": "conv_a_1", "member_id": "mem_toyo", "following": true]],
+                ])
+            case "/v2/events/latest":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["latest_seq": 900])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: 404, body: ["code": "not_found", "message": path])
+            }
+        }
+        store.hydrationConcurrency = 2
+        await store.refreshAll()
+
+        #expect(store.workspaceName == "Example Works")
+        for convID in convIDs {
+            #expect(store.messagesByConversation[convID]?.map(\.id) == ["\(convID)_1", "\(convID)_2"])
+            #expect(store.unreadCountByConversation[convID] == 1)
+            #expect(store.conversationMembersByConversation[convID]?.count == 2)
+            #expect(store.conversationsByID[convID]?.memberIDs.sorted() == ["bot_pa", "mem_toyo"])
+            #expect(store.threadRootsByID["\(convID)_1"] != nil)
+        }
+        #expect(store.messagesByConversation["conv_old"] == nil, "Archived conversations are not hydrated")
+        #expect(store.savedItems.map(\.messageID) == ["conv_b_1"])
+        #expect(store.isFollowingThread(rootID: "conv_a_1"))
+        #expect(store.lastEventSeq == 900)
+        #expect(inFlight.get().max <= 2, "At most `hydrationConcurrency` conversations hydrate at once")
+        let hydratedConversations = Set(transport.requests.filter { $0.url?.path == "/v2/read" }.compactMap { p0Query($0, "conversation_id") })
+        #expect(hydratedConversations == Set(convIDs))
+    }
+
+    @Test func workspaceNameFromMeIsPersistedForTheNextLaunch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("imv2-ws-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (creds, _) = makeTestCredentials(memberID: "mem_toyo")
+        let transport = MockIMV2HTTPTransport { req in
+            if req.url?.path == "/v1/me" {
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    "company_id": "co_toyo", "company_name": "Example Works",
+                    "member": p0Member("mem_toyo"),
+                    "device": ["id": "dev_ios_1", "member_id": "mem_toyo", "device_label": "Duo", "platform": "ios", "public_key": "k", "status": "active"],
+                ])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        let first = IMV2Store(
+            credentialStore: InMemoryIMV2CredentialStore(initial: creds),
+            cache: try IMV2SQLiteCache(databaseURL: dir.appendingPathComponent("a.sqlite3")),
+            transport: transport,
+            sleep: { _ in },
+            attachmentCacheDirectory: nil
+        )
+        await first.bootstrapFromCache()
+        #expect(first.workspaceName == nil)
+        await first.refreshAll()
+        #expect(first.workspaceName == "Example Works")
+
+        // Next launch, offline: the name is there before any request.
+        let offline = MockIMV2HTTPTransport { _ in throw URLError(.notConnectedToInternet) }
+        let second = IMV2Store(
+            credentialStore: InMemoryIMV2CredentialStore(initial: creds),
+            cache: try IMV2SQLiteCache(databaseURL: dir.appendingPathComponent("a.sqlite3")),
+            transport: offline,
+            sleep: { _ in },
+            attachmentCacheDirectory: nil
+        )
+        await second.bootstrapFromCache()
+        #expect(second.workspaceName == "Example Works")
+
+        await second.signOut()
+        #expect(second.workspaceName == nil)
+    }
+
+    @Test func readCursorsCountAsSyncedOnlyAfterTheServerAnswers() async throws {
+        let (store, _) = await makeStore { req in
+            switch req.url?.path ?? "" {
+            case "/v2/messages":
+                if p0Query(req, "root_id") == "root_1" {
+                    return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                        p0Message("root_1", seq: 1, replyCount: 1),
+                        p0Message("r_1", seq: 3, root: "root_1"),
+                    ])
+                }
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    p0Message("root_1", seq: 1, replyCount: 1),
+                    p0Message("m_2", seq: 2),
+                ])
+            case "/v2/read":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["conversation_id": "conv_1", "member_id": "mem_toyo", "seq": 2])
+            case "/v2/threads/read":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    "conversation_id": "conv_1", "member_id": "mem_toyo", "root_id": "root_1", "seq": 1,
+                ])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+            }
+        }
+        #expect(!store.syncedReadCursorConversations.contains("conv_1"))
+        await store.selectConversation("conv_1")
+        #expect(store.syncedReadCursorConversations.contains("conv_1"))
+        #expect(store.readCursorByConversation["conv_1"] == 2, "the cursor is the server's, not a local guess")
+
+        #expect(!store.syncedThreadReadCursorRoots.contains("root_1"))
+        await store.openThread(conversationID: "conv_1", rootID: "root_1")
+        #expect(store.syncedThreadReadCursorRoots.contains("root_1"))
+        #expect(store.threadReadCursorByRoot["root_1"] == 1)
+    }
+
+    @Test func readCursorIsMarkedSyncedEvenWhenTheServerFails() async throws {
+        let (store, _) = await makeStore { req in
+            if req.url?.path == "/v2/read" {
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: 500, body: ["code": "x", "message": "down"])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        await store.selectConversation("conv_1")
+        #expect(store.syncedReadCursorConversations.contains("conv_1"), "a failed fetch must not leave the New line waiting forever")
+    }
+
+    @Test func followThreadPostsAndRevertsOnFailure() async throws {
+        let shouldFail = P0Box(false)
+        let (store, transport) = await makeStore { req in
+            if req.url?.path == "/v2/threads/follow" {
+                let fail = shouldFail.get()
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: fail ? 500 : 200, body: fail ? ["code": "x", "message": "down"] : ["ok": true])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        try await store.setThreadFollow(conversationID: "conv_1", rootID: "root", following: true)
+        #expect(store.isFollowingThread(rootID: "root"))
+        let body = try JSONSerialization.jsonObject(with: transport.requests.last?.httpBody ?? Data()) as? [String: Any]
+        #expect(body?["root_id"] as? String == "root")
+        #expect(body?["following"] as? Bool == true)
+
+        shouldFail.update { $0 = true }
+        await #expect(throws: IMV2APIError.self) {
+            try await store.setThreadFollow(conversationID: "conv_1", rootID: "root", following: false)
+        }
+        #expect(store.isFollowingThread(rootID: "root"), "A failed unfollow is rolled back")
+    }
+
+    // P0.6 - selection
+
+    @Test func selectConversationCanPreserveTheOpenThread() async throws {
+        let (store, _) = await makeStore { req in try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: []) }
+        await store.openThread(conversationID: "conv_1", rootID: "root")
+        await store.selectConversation("conv_2", preserveThread: true)
+        #expect(store.selectedConversationID == "conv_2")
+        #expect(store.activeThreadRootID == "root")
+        await store.selectConversation("conv_3")
+        #expect(store.activeThreadRootID == nil)
+    }
+
+    // P0.7 - push routing
+
+    @Test func pushTapOpensThreadAndPublishesDeepLinkRequest() async throws {
+        let (store, transport) = await makeStore { req in
+            if req.url?.path == "/v2/messages", p0Query(req, "root_id") == "root_7" {
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [
+                    p0Message("root_7", conv: "conv_dm", seq: 1, replyCount: 1),
+                    p0Message("reply_8", conv: "conv_dm", seq: 2, root: "root_7"),
+                ])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        #expect(store.handlePushNotification(userInfo: ["aps": ["alert": "x"]]) == nil, "Not a Gian IM payload")
+
+        let route = store.handlePushNotification(userInfo: [
+            "aps": ["alert": ["title": "PA Bot", "body": "Done"]],
+            "gian": ["conversation_id": "conv_dm", "root_id": "root_7", "message_id": "reply_8"],
+        ])
+        #expect(route?.rootID == "root_7")
+        let consumed = await store.consumePendingDeepLinkRoute()
+        #expect(consumed == route)
+        #expect(store.deepLinkRequest?.route == route)
+        #expect(store.pendingDeepLinkRoute == nil)
+        #expect(store.selectedConversationID == "conv_dm")
+        #expect(store.activeThreadRootID == "root_7")
+        #expect(store.threadMessagesByRoot["root_7"]?.map(\.id) == ["reply_8"])
+        #expect(store.threadRootsByID["root_7"] != nil)
+        #expect(transport.requests.contains { p0Query($0, "root_id") == "root_7" })
+
+        // A second tap on the same route is a new request.
+        let firstID = store.deepLinkRequest?.id
+        store.handlePushNotification(userInfo: ["gian": ["conversation_id": "conv_dm"]])
+        await store.consumePendingDeepLinkRoute()
+        #expect(store.deepLinkRequest?.id != firstID)
+        #expect(store.activeThreadRootID == nil)
+        #expect(await store.consumePendingDeepLinkRoute() == nil)
+    }
+
+    @Test func deviceTokenIsRegisteredNowOrAfterEnrollment() async throws {
+        let (store, transport) = await makeStore { req in try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["ok": true]) }
+        try await store.registerDevicePushToken("ABCDEF01", environment: .sandbox, bundleID: "dev.gian.ios")
+        let request = try #require(transport.requests.first { $0.url?.path == "/v1/devices/push-token" })
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        #expect(body?["token"] as? String == "abcdef01")
+        #expect(body?["environment"] as? String == "sandbox")
+        #expect(body?["bundle_id"] as? String == "dev.gian.ios")
+    }
+
+    // P0.7 - attachments
+
+    @Test func attachmentDataUsesMemoryThenDiskCache() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("imv2-att-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let payload = Data("PNGDATA".utf8)
+        let handler: MockIMV2HTTPTransport.Handler = { req in
+            switch req.url?.path {
+            case "/v2/attachments/download":
+                return MockIMV2HTTPTransport.rawResponse(url: req.url!, headers: ["Content-Type": "image/png"], data: payload)
+            case "/v2/attachments/upload":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["id": "att_up", "name": "", "content_type": "", "size": 0])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+            }
+        }
+        let (store, transport) = await makeStore(attachmentDir: dir, handler: handler)
+        #expect(try await store.attachmentData(conversationID: "conv_1", attachmentID: "att_1") == payload)
+        #expect(try await store.attachmentData(conversationID: "conv_1", attachmentID: "att_1") == payload)
+        #expect(transport.requests.filter { $0.url?.path == "/v2/attachments/download" }.count == 1)
+
+        // A fresh store (relaunch) reads the disk cache.
+        let (relaunched, relaunchedTransport) = await makeStore(attachmentDir: dir, handler: handler)
+        #expect(try await relaunched.attachmentData(conversationID: "conv_1", attachmentID: "att_1") == payload)
+        #expect(relaunchedTransport.requests.isEmpty)
+
+        // Uploads seed the cache and fill in missing metadata.
+        let uploaded = try await relaunched.uploadAttachment(conversationID: "conv_1", filename: "shot.png", contentType: "image/png", data: Data("UP".utf8))
+        #expect(uploaded.id == "att_up" && uploaded.name == "shot.png" && uploaded.contentType == "image/png" && uploaded.size == 2)
+        #expect(try await relaunched.attachmentData(conversationID: "conv_1", attachmentID: "att_up") == Data("UP".utf8))
+        #expect(!relaunchedTransport.requests.contains { $0.url?.path == "/v2/attachments/download" })
+
+        await relaunched.signOut()
+        #expect(!FileManager.default.fileExists(atPath: dir.path), "Sign out clears the attachment cache")
+    }
+
+    // P0.7 - Later done
+
+    @Test func setLaterDoneMarksAndReopensAndRollsBack() async throws {
+        let fail = P0Box(false)
+        let (store, transport) = await makeStore { req in
+            if req.url?.path == "/v2/later/done" {
+                let shouldFail = fail.get()
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, status: shouldFail ? 500 : 200, body: shouldFail ? ["code": "x", "message": "down"] : ["ok": true])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["ok": true])
+        }
+        try await store.setLater(conversationID: "conv_1", messageID: "m1", saved: true)
+        let itemID = try #require(store.savedItems.first?.id)
+
+        try await store.setLaterDone(itemID: itemID, done: true)
+        #expect(store.savedItems.first?.done == true)
+        let body = try JSONSerialization.jsonObject(with: transport.requests.last?.httpBody ?? Data()) as? [String: Any]
+        #expect(body?["message_id"] as? String == "m1")
+        #expect(body?["done"] as? Bool == true)
+
+        try await store.setLaterDone(itemID: itemID, done: false)
+        #expect(store.savedItems.first?.done == false)
+
+        fail.update { $0 = true }
+        await #expect(throws: IMV2APIError.self) { try await store.setLaterDone(itemID: itemID, done: true) }
+        #expect(store.savedItems.first?.done == false)
+        await #expect(throws: IMV2APIError.self) { try await store.setLaterDone(itemID: "missing", done: true) }
+    }
+
+    @Test func hydrateMessageFetchesSavedMessagesOutsideTheTimeline() async throws {
+        let (store, _) = await makeStore { req in
+            if req.url?.path == "/v2/message" {
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["message": p0Message("old_saved", seq: 2, body: "From last month")])
+            }
+            return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [])
+        }
+        let message = await store.hydrateMessage(conversationID: "conv_1", messageID: "old_saved")
+        #expect(message?.body == "From last month")
+        #expect(store.message(id: "old_saved", conversationID: "conv_1")?.body == "From last month")
+    }
+}
+
+struct IMV2P0WireTests {
+    @Test func decodesFollowsLatestSeqAndWorkspaceNameVariants() throws {
+        let follows = try IMV2APIClient.decodeList(
+            IMV2ThreadFollow.self,
+            from: Data(#"[{"conversation_id":"c","root_id":"r","member_id":"m"}]"#.utf8),
+            wrapperKeys: ["follows"]
+        )
+        #expect(follows.first?.following == true && follows.first?.id == "c:r")
+        let wrapped = try IMV2APIClient.decodeList(
+            IMV2ThreadFollow.self,
+            from: Data(#"{"items":[{"conversation_id":"c","root_id":"r2","following":false}]}"#.utf8),
+            wrapperKeys: ["follows", "items"]
+        )
+        #expect(wrapped.first?.rootID == "r2" && wrapped.first?.following == false)
+        #expect(try IMV2APIClient.decodeList(IMV2ThreadFollow.self, from: Data(#"{"follows":null}"#.utf8), wrapperKeys: ["follows"]).isEmpty)
+
+        #expect(try IMV2APIClient.decodeSeq(from: Data("42".utf8)) == 42)
+        #expect(try IMV2APIClient.decodeSeq(from: Data(#"{"seq":7}"#.utf8)) == 7)
+        #expect(try IMV2APIClient.decodeSeq(from: Data(#"{"latest_seq":9}"#.utf8)) == 9)
+
+        let device = #""device":{"id":"d","member_id":"m","device_label":"l","platform":"ios","public_key":"k","status":"active"}"#
+        let member = #""member":{"id":"m","kind":"human","handle":"m","display_name":"M","status":"active"}"#
+        for (json, expected) in [
+            ("{\(member),\(device),\"company_name\":\"Acme\"}", "Acme"),
+            ("{\(member),\(device),\"company\":{\"id\":\"co\",\"display_name\":\"Acme Co\"}}", "Acme Co"),
+            ("{\(member),\(device),\"workspace_name\":\" Acme WS \"}", "Acme WS"),
+            ("{\(member),\(device)}", nil),
+        ] as [(String, String?)] {
+            let me = try IMV2JSON.makeDecoder().decode(IMV2MeResponse.self, from: Data(json.utf8))
+            #expect(me.workspaceName == expected)
+        }
+    }
+
+    @Test func getMessageAndFollowEndpointsMatchWireContract() async throws {
+        let (creds, _) = makeTestCredentials()
+        let transport = MockIMV2HTTPTransport { req in
+            switch req.url?.path {
+            case "/v2/message":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: p0Message("m9", seq: 9))
+            case "/v2/threads/follows":
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: [["conversation_id": "conv_1", "root_id": "m9"]])
+            default:
+                return try MockIMV2HTTPTransport.jsonResponse(url: req.url!, body: ["ok": true])
+            }
+        }
+        let client = IMV2APIClient(credentials: creds, transport: transport)
+        #expect(try await client.getMessage(conversationID: "conv_1", messageID: "m9").seq == 9)
+        #expect(try await client.listThreadFollows().map(\.rootID) == ["m9"])
+        try await client.followThread(conversationID: "conv_1", rootID: "m9", following: true)
+
+        let get = transport.requests[0]
+        #expect(get.httpMethod == "GET")
+        #expect(p0Query(get, "conversation_id") == "conv_1" && p0Query(get, "message_id") == "m9")
+        #expect(get.value(forHTTPHeaderField: IMV2AuthHeaders.signature) != nil)
+        let follow = transport.requests[2]
+        #expect(follow.httpMethod == "POST" && follow.url?.path == "/v2/threads/follow")
+        let body = try JSONSerialization.jsonObject(with: follow.httpBody ?? Data()) as? [String: Any]
+        #expect(body?["conversation_id"] as? String == "conv_1")
+        #expect((body?["actor"] as? [String: Any])?["id"] as? String == creds.memberID)
+        #expect(body?["op_id"] as? String != nil)
+    }
+
+    @Test func webSocketReportsConnectedOnlyAfterTheHandshakeOpens() async throws {
+        let (creds, _) = makeTestCredentials()
+        let refused = MockWebSocketTask(steps: [])
+        refused.openError = URLError(.badServerResponse)
+        let opens = MockWebSocketTask(steps: [.fail(IMV2APIError.deviceRevoked(message: "stop"))])
+        let factory = MockWebSocketFactory(tasks: [refused, opens])
+        let client = IMV2WebSocketClient(
+            credentials: creds,
+            factory: factory,
+            config: IMV2WebSocketConfig(initialBackoffSeconds: 0.01, maxBackoffSeconds: 0.01, pingIntervalSeconds: 60),
+            sleep: { _ in }
+        )
+        var states: [String] = []
+        for await event in await client.events(afterSeq: 0) {
+            if case .connectionStateChanged(let state) = event {
+                switch state {
+                case .connecting: states.append("connecting")
+                case .connected: states.append("connected")
+                case .reconnecting: states.append("reconnecting")
+                case .authFailed: states.append("authFailed")
+                case .disconnected: states.append("disconnected")
+                }
+            }
+        }
+        #expect(states.prefix(4) == ["connecting", "reconnecting", "reconnecting", "connected"], "\(states)")
+        #expect(states.filter { $0 == "connected" }.count == 1, "The refused socket never reported connected")
+        #expect(states.last == "authFailed")
     }
 }
