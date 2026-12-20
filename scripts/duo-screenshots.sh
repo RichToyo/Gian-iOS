@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Screenshots of every Gian iOS v2 M1 surface against offline IMV2 preview fixtures.
+# Screenshots of every Gian iOS v2 (M1 + M2) surface against offline IMV2 preview fixtures.
 #
 #   scripts/duo-screenshots.sh <out-dir> [device-udid] [screens...]
 #
@@ -22,7 +22,7 @@ fi
 
 screens=("$@")
 if [ ${#screens[@]} -eq 0 ]; then
-  screens=(enroll home channel dm thread dms drawer)
+  screens=(enroll home channel dm thread lightbox mention dms activity search you later drawer)
 fi
 
 mkdir -p "$out"
