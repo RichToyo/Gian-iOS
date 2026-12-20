@@ -46,6 +46,21 @@ final class IMV2DuoSnapshotTests: XCTestCase {
         try await render(specs)
     }
 
+    /// PR #1 audit fixes + M3: the full-width thread page (never a docked
+    /// inspector), the Threads list, and channels with also-sent replies.
+    func testRenderM3ScreensInnerPortraitAndLandscape() async throws {
+        let screens: [IMV2PreviewScreen] = [.channel, .thread, .threads, .home]
+        var specs: [Spec] = []
+        for screen in screens {
+            for (orientation, size) in [("portrait", Self.portrait), ("landscape", Self.landscape)] {
+                for (styleName, style) in [("light", UIUserInterfaceStyle.light), ("dark", .dark)] {
+                    specs.append(("m3-inner-\(orientation)-\(screen.rawValue)-\(styleName)", size, screen, style))
+                }
+            }
+        }
+        try await render(specs)
+    }
+
     private func render(_ specs: [Spec]) async throws {
         let outDir = ProcessInfo.processInfo.environment["IMV2_SNAPSHOT_OUT"]
 
