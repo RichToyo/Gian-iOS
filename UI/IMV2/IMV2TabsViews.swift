@@ -1,0 +1,1012 @@
+import SwiftUI
+import GianCore
+
+// MARK: - Appearance Preference
+
+enum IMV2Appearance: String, CaseIterable, Identifiable, Sendable {
+    case system = "System"
+    case light = "Light"
+    case dark = "Dark"
+
+    var id: String { rawValue }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+// MARK: - DMs Tab
+
+struct IMV2DMsView: View {
+    let store: IMV2Store
+    @Bindable var nav: IMV2NavigationModel
+    let isSidebar: Bool
+    let layoutMode: IMV2ShellMode
+
+    @Environment(\.gianAccent) private var accent
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            IMV2Color.background.ignoresSafeArea()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    Text("Direct Messages")
+                        .font(.title.bold())
+                        .foregroundStyle(IMV2Color.label)
+                        .padding(.horizontal, IMV2Space.margin)
+                        .padding(.top, IMV2Space.md)
+                        .padding(.bottom, IMV2Space.gap)
+
+                    if store.dms.isEmpty {
+                        ContentUnavailableView(
+                            "No direct messages yet",
+                            systemImage: "bubble.left.and.bubble.right",
+                            description: Text("Tap + to message a teammate or bot.")
+                        )
+                        .padding(.top, IMV2Space.emptyRhythm)
+                    } else {
+                        ForEach(store.dms) { dm in
+                            dmListRow(dm)
+                        }
+                    }
+
+                    Spacer(minLength: 92)
+                }
+            }
+            .refreshable {
+                await store.refreshAll()
+            }
+
+            Button {
+                nav.showingComposeSheet = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(IMV2Color.onAccent)
+                    .frame(width: IMV2Space.fabSize, height: IMV2Space.fabSize)
+                    .background(IMV2Color.accent(for: accent), in: Circle())
+                    .shadow(color: Color.black.opacity(0.24), radius: 12, y: 6)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, IMV2Space.margin)
+            .padding(.bottom, IMV2Space.margin)
+            .accessibilityLabel("Start a new direct message")
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    nav.showingPersonalSheet = true
+                } label: {
+                    IMV2ToolbarAvatar(member: store.currentMember)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Your profile")
+            }
+            .verticalPreferredOnDuo()
+        }
+    }
+
+    private func dmListRow(_ dm: IMV2Conversation) -> some View {
+        let meID = store.currentMemberID ?? ""
+        let peerID = dm.peerMemberID(excluding: meID)
+        let peer = peerID.flatMap { store.membersByID[$0] }
+        let title = peer?.displayName ?? "Direct Message"
+        let unread = store.unreadCountByConversation[dm.id] ?? dm.unreadCount
+        let lastMessage = store.messagesByConversation[dm.id]?.last
+        let previewText = lastMessage.map { msg in
+            let prefix = msg.sender.id == meID ? "You: " : ""
+            return prefix + msg.body.replacingOccurrences(of: "\n", with: " ")
+        } ?? "No messages yet"
+        let isSelected = isSidebar && nav.selectedConversationID == dm.id
+
+        return Button {
+            nav.selectConversation(dm.id, in: layoutMode)
+        } label: {
+            HStack(alignment: .center, spacing: IMV2Space.gap) {
+                IMV2MemberAvatar(
+                    member: peer,
+                    fallbackName: title,
+                    size: IMV2Space.avatarList,
+                    showsPresence: true,
+                    presenceCutoutColor: isSelected ? IMV2Color.selectionFill(for: accent) : IMV2Color.background
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(unread > 0 || isSelected ? .body.bold() : .body.weight(.medium))
+                            .foregroundStyle(isSelected ? IMV2Color.onSelection : IMV2Color.label)
+                            .lineLimit(1)
+                        if peer?.isBot == true {
+                            IMV2BotTag()
+                        }
+                        Spacer(minLength: 4)
+                        if let date = lastMessage?.createdAt ?? dm.lastMessageAt {
+                            Text(IMV2TimeFormat.short(date))
+                                .font(.footnote)
+                                .foregroundStyle(isSelected ? IMV2Color.onSelection.opacity(0.85) : IMV2Color.label3)
+                        }
+                    }
+
+                    HStack(spacing: IMV2Space.md) {
+                        Text(previewText)
+                            .font(.subheadline)
+                            .foregroundStyle(isSelected ? IMV2Color.onSelection.opacity(0.9) : IMV2Color.label2)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if unread > 0 && !isSelected {
+                            IMV2UnreadBadge(count: unread)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, IMV2Space.gap)
+            .padding(.vertical, 10)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous)
+                        .fill(IMV2Color.selectionFill(for: accent))
+                }
+            }
+            .padding(.horizontal, IMV2Space.sm)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Activity Tab
+
+struct IMV2ActivityView: View {
+    let store: IMV2Store
+    @Bindable var nav: IMV2NavigationModel
+    let layoutMode: IMV2ShellMode
+
+    enum Filter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case mentions = "Mentions"
+        case threads = "Threads"
+        var id: String { rawValue }
+    }
+
+    @Environment(\.gianAccent) private var accent
+    @State private var filter: Filter = .all
+
+    private var items: [IMV2Message] {
+        switch filter {
+        case .all:
+            return store.mentionMessages
+        case .mentions:
+            return store.mentionMessages.filter { !$0.isThreadReply }
+        case .threads:
+            return store.threadMessagesByRoot.values
+                .flatMap { $0 }
+                .filter { !$0.isDeleted && $0.sender.id != store.currentMemberID }
+                .sorted { $0.createdAt > $1.createdAt }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                Text("Activity")
+                    .font(.title.bold())
+                    .foregroundStyle(IMV2Color.label)
+                    .padding(.horizontal, IMV2Space.margin)
+                    .padding(.top, IMV2Space.md)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: IMV2Space.md) {
+                        ForEach(Filter.allCases) { option in
+                            let selected = filter == option
+                            Button {
+                                filter = option
+                            } label: {
+                                Text(option.rawValue)
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(selected ? IMV2Color.onAccent : IMV2Color.label)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        selected ? IMV2Color.label : IMV2Color.surface,
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(IMV2Color.hairline2, lineWidth: selected ? 0 : 0.5)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, IMV2Space.margin)
+                    .padding(.vertical, IMV2Space.gap)
+                }
+
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        "You're all caught up",
+                        systemImage: "bell.slash",
+                        description: Text("Mentions and thread replies will appear here.")
+                    )
+                    .padding(.top, IMV2Space.emptyRhythm)
+                } else {
+                    ForEach(items) { message in
+                        activityRow(message)
+                    }
+                }
+            }
+        }
+        .background(IMV2Color.background)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Mark all read", systemImage: "checkmark") {
+                    Task { await markAllRead() }
+                }
+            }
+        }
+    }
+
+    private func activityRow(_ message: IMV2Message) -> some View {
+        let sender = store.membersByID[message.sender.id]
+        let conv = store.conversationsByID[message.conversationID]
+        let isUnread = message.seq > (store.readCursorByConversation[message.conversationID] ?? 0)
+        let contextLabel: String = {
+            let place = conv.map { $0.kind == .channel ? "#\($0.name)" : "Direct message" } ?? "Conversation"
+            return message.isThreadReply ? "Reply in thread · \(place)" : "Mention in \(place)"
+        }()
+
+        return Button {
+            if let rootID = message.rootID, !rootID.isEmpty {
+                nav.openThread(conversationID: message.conversationID, rootID: rootID)
+            } else {
+                nav.selectConversation(message.conversationID, in: layoutMode)
+            }
+        } label: {
+            HStack(alignment: .top, spacing: IMV2Space.gap) {
+                IMV2MemberAvatar(
+                    member: sender,
+                    fallbackName: message.sender.id,
+                    size: IMV2Space.avatarMessage
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(contextLabel)
+                            .font(.footnote)
+                            .foregroundStyle(IMV2Color.label3)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(IMV2TimeFormat.short(message.createdAt))
+                            .font(.footnote)
+                            .foregroundStyle(IMV2Color.label3)
+                        if isUnread {
+                            Circle()
+                                .fill(IMV2Color.badge)
+                                .frame(width: 7, height: 7)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(sender?.displayName ?? message.sender.id)
+                            .font(.body.bold())
+                            .foregroundStyle(IMV2Color.label)
+                        if sender?.isBot == true || message.sender.kind == .bot {
+                            IMV2BotTag()
+                        }
+                    }
+
+                    Text(message.body)
+                        .font(.subheadline)
+                        .foregroundStyle(IMV2Color.label2)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(.horizontal, IMV2Space.margin)
+            .padding(.vertical, IMV2Space.gap)
+            .background(isUnread ? IMV2Color.accentSoft(for: accent) : IMV2Color.background)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(IMV2Color.hairline).frame(height: 0.5)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func markAllRead() async {
+        for (convID, messages) in store.messagesByConversation {
+            if let maxSeq = messages.map(\.seq).max(), maxSeq > 0 {
+                try? await store.markRead(conversationID: convID, seq: maxSeq)
+            }
+        }
+    }
+}
+
+// MARK: - Later (Saved) Tab
+
+struct IMV2LaterView: View {
+    let store: IMV2Store
+    @Bindable var nav: IMV2NavigationModel
+    let layoutMode: IMV2ShellMode
+
+    enum Segment: String, CaseIterable, Identifiable {
+        case inProgress = "In progress"
+        case completed = "Completed"
+        var id: String { rawValue }
+    }
+
+    @State private var segment: Segment = .inProgress
+
+    private var filteredItems: [IMV2SavedItem] {
+        switch segment {
+        case .inProgress: store.savedItems.filter { !$0.done }
+        case .completed: store.savedItems.filter(\.done)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: IMV2Space.gap) {
+                Text("Later")
+                    .font(.title.bold())
+                    .foregroundStyle(IMV2Color.label)
+                    .padding(.horizontal, IMV2Space.margin)
+                    .padding(.top, IMV2Space.md)
+
+                Picker("Saved filter", selection: $segment) {
+                    ForEach(Segment.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, IMV2Space.margin)
+
+                if filteredItems.isEmpty {
+                    ContentUnavailableView(
+                        segment == .inProgress ? "No saved items" : "No completed items",
+                        systemImage: "bookmark",
+                        description: Text("Save messages from any channel or DM to follow up later.")
+                    )
+                    .padding(.top, IMV2Space.emptyRhythm)
+                } else {
+                    ForEach(filteredItems) { item in
+                        savedCard(item)
+                    }
+                }
+            }
+            .padding(.bottom, IMV2Space.sectionGap)
+        }
+        .background(IMV2Color.background)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func savedCard(_ item: IMV2SavedItem) -> some View {
+        let conv = store.conversationsByID[item.conversationID]
+        let message = findMessage(id: item.messageID, conversationID: item.conversationID)
+        let sender = message.flatMap { store.membersByID[$0.sender.id] }
+        let placeName: String = {
+            guard let conv else { return "Conversation" }
+            if conv.kind == .channel { return "#\(conv.name)" }
+            return "Direct message"
+        }()
+
+        return Button {
+            nav.selectConversation(item.conversationID, in: layoutMode)
+            nav.setScrollAnchor(item.messageID, for: .conversation(item.conversationID))
+        } label: {
+            VStack(alignment: .leading, spacing: IMV2Space.md) {
+                HStack {
+                    Label(placeName, systemImage: conv?.kind == .channel ? "number" : "bubble.left.and.bubble.right")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(IMV2Color.label3)
+                    Spacer()
+                    Text(IMV2TimeFormat.short(item.createdAt))
+                        .font(.footnote)
+                        .foregroundStyle(IMV2Color.reminder)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(IMV2Color.reminderSoft, in: Capsule())
+                }
+
+                HStack(spacing: IMV2Space.md) {
+                    IMV2MemberAvatar(
+                        member: sender,
+                        fallbackName: sender?.displayName ?? "?",
+                        size: IMV2Space.avatarRow
+                    )
+                    Text(sender?.displayName ?? "Teammate")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(IMV2Color.label)
+                    if sender?.isBot == true {
+                        IMV2BotTag()
+                    }
+                    Spacer()
+                }
+
+                if let body = message?.body {
+                    Text(body)
+                        .font(.subheadline)
+                        .foregroundStyle(IMV2Color.label2)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(IMV2Space.margin)
+            .background(IMV2Color.surface, in: RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous)
+                    .stroke(IMV2Color.hairline2, lineWidth: 0.5)
+            )
+            .padding(.horizontal, IMV2Space.margin)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func findMessage(id: String, conversationID: String) -> IMV2Message? {
+        if let found = store.messagesByConversation[conversationID]?.first(where: { $0.id == id }) {
+            return found
+        }
+        for replies in store.threadMessagesByRoot.values {
+            if let found = replies.first(where: { $0.id == id }) { return found }
+        }
+        return nil
+    }
+}
+
+// MARK: - Search (Jump to) Tab
+
+struct IMV2SearchView: View {
+    let store: IMV2Store
+    @Binding var query: String
+    var onSelectConversation: (String) -> Void
+    var onSelectMessage: (IMV2Message) -> Void
+
+    @State private var remoteResults: [IMV2Message] = []
+
+    private var trimmed: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var matchingConversations: [IMV2Conversation] {
+        let all = store.channels + store.dms
+        guard !trimmed.isEmpty else { return Array(all.prefix(8)) }
+        let q = trimmed.lowercased()
+        let meID = store.currentMemberID ?? ""
+        return all.filter { conv in
+            if conv.kind == .channel {
+                return conv.name.lowercased().contains(q)
+            }
+            let peerName = conv.peerMemberID(excluding: meID).flatMap { store.membersByID[$0]?.displayName } ?? ""
+            return peerName.lowercased().contains(q)
+        }
+    }
+
+    private var displayedMessages: [IMV2Message] {
+        if !remoteResults.isEmpty { return remoteResults }
+        guard !trimmed.isEmpty else { return [] }
+        let q = trimmed.lowercased()
+        let cached = store.messagesByConversation.values.flatMap { $0 }
+        return cached
+            .filter { !$0.isDeleted && $0.body.lowercased().contains(q) }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    var body: some View {
+        List {
+            if !matchingConversations.isEmpty {
+                Section("Conversations") {
+                    ForEach(matchingConversations) { conv in
+                        conversationHitRow(conv)
+                    }
+                }
+            }
+
+            if !displayedMessages.isEmpty {
+                Section("Messages") {
+                    ForEach(displayedMessages) { message in
+                        messageHitRow(message)
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(IMV2Color.background)
+        .navigationTitle("Jump to")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: "Jump to or search…")
+        .task(id: trimmed) {
+            guard trimmed.count >= 2 else {
+                remoteResults = []
+                return
+            }
+            if let hits = try? await store.searchMessages(query: trimmed, limit: 30) {
+                remoteResults = hits
+            }
+        }
+    }
+
+    private func conversationHitRow(_ conv: IMV2Conversation) -> some View {
+        let meID = store.currentMemberID ?? ""
+        let peer = conv.peerMemberID(excluding: meID).flatMap { store.membersByID[$0] }
+        return Button {
+            onSelectConversation(conv.id)
+        } label: {
+            HStack(spacing: IMV2Space.gap) {
+                if conv.kind == .channel {
+                    Image(systemName: "number")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(IMV2Color.label2)
+                        .frame(width: IMV2Space.avatarRow)
+                    Text(conv.name)
+                        .font(.body)
+                        .foregroundStyle(IMV2Color.label)
+                    Spacer()
+                    Text("\(conv.memberIDs.count) members")
+                        .font(.footnote)
+                        .foregroundStyle(IMV2Color.label3)
+                } else {
+                    IMV2MemberAvatar(
+                        member: peer,
+                        fallbackName: "DM",
+                        size: IMV2Space.avatarRow,
+                        showsPresence: true
+                    )
+                    Text(peer?.displayName ?? "Direct Message")
+                        .font(.body)
+                        .foregroundStyle(IMV2Color.label)
+                    if peer?.isBot == true {
+                        IMV2BotTag()
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .listRowBackground(IMV2Color.background)
+    }
+
+    private func messageHitRow(_ message: IMV2Message) -> some View {
+        let sender = store.membersByID[message.sender.id]
+        let conv = store.conversationsByID[message.conversationID]
+        let convLabel = conv.map { $0.kind == .channel ? "#\($0.name)" : "DM" } ?? ""
+        return Button {
+            onSelectMessage(message)
+        } label: {
+            HStack(alignment: .top, spacing: IMV2Space.gap) {
+                IMV2MemberAvatar(member: sender, fallbackName: message.sender.id, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(sender?.displayName ?? message.sender.id)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(IMV2Color.label)
+                        Text(convLabel)
+                            .font(.footnote)
+                            .foregroundStyle(IMV2Color.label3)
+                        Spacer()
+                        Text(IMV2TimeFormat.short(message.createdAt))
+                            .font(.footnote)
+                            .foregroundStyle(IMV2Color.label3)
+                    }
+                    Text(message.body)
+                        .font(.subheadline)
+                        .foregroundStyle(IMV2Color.label2)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .listRowBackground(IMV2Color.background)
+    }
+}
+
+// MARK: - Compose Sheet (New DM or New Channel — Pure IM)
+
+struct IMV2ComposeSheet: View {
+    let store: IMV2Store
+    var onOpened: (String) -> Void
+
+    enum Mode: String, CaseIterable, Identifiable {
+        case dm = "Direct Message"
+        case channel = "New Channel"
+        var id: String { rawValue }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.gianAccent) private var accent
+    @State private var mode: Mode = .dm
+    @State private var searchText = ""
+    @State private var channelName = ""
+    @State private var channelTopic = ""
+    @State private var busy = false
+    @State private var errorMessage: String?
+
+    private var availableMembers: [IMV2Member] {
+        let meID = store.currentMemberID
+        let list = store.members.filter { $0.id != meID && $0.isActive }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return list }
+        return list.filter {
+            $0.displayName.lowercased().contains(q) || $0.handle.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Compose mode", selection: $mode) {
+                    ForEach(Mode.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(IMV2Space.margin)
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(IMV2Color.badge)
+                        .padding(.horizontal, IMV2Space.margin)
+                        .padding(.bottom, IMV2Space.md)
+                }
+
+                switch mode {
+                case .dm:
+                    dmPicker
+                case .channel:
+                    channelCreator
+                }
+            }
+            .background(IMV2Color.background)
+            .navigationTitle("New Message")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var dmPicker: some View {
+        List(availableMembers) { member in
+            Button {
+                startDM(with: member)
+            } label: {
+                HStack(spacing: IMV2Space.gap) {
+                    IMV2MemberAvatar(member: member, size: 32, showsPresence: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(member.displayName)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(IMV2Color.label)
+                            if member.isBot {
+                                IMV2BotTag()
+                            }
+                        }
+                        Text("@\(member.handle)")
+                            .font(.footnote)
+                            .foregroundStyle(IMV2Color.label3)
+                    }
+                    Spacer()
+                }
+            }
+            .disabled(busy)
+            .listRowBackground(IMV2Color.background)
+        }
+        .listStyle(.plain)
+        .searchable(text: $searchText, prompt: "Filter teammates and bots")
+    }
+
+    private var channelCreator: some View {
+        Form {
+            Section("Channel details") {
+                TextField("Channel name (e.g. mobile-v2)", text: $channelName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Topic (optional)", text: $channelTopic)
+            }
+
+            Section {
+                Button {
+                    createChannel()
+                } label: {
+                    HStack {
+                        Spacer()
+                        if busy { ProgressView() }
+                        Text("Create Channel")
+                            .font(.body.weight(.semibold))
+                        Spacer()
+                    }
+                }
+                .disabled(busy || channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .foregroundStyle(IMV2Color.accent(for: accent))
+            }
+        }
+        .scrollContentBackground(.hidden)
+    }
+
+    private func startDM(with member: IMV2Member) {
+        busy = true
+        errorMessage = nil
+        Task {
+            defer { busy = false }
+            do {
+                let conv = try await store.openDM(targetMemberID: member.id)
+                onOpened(conv.id)
+            } catch let error as IMV2APIError {
+                errorMessage = error.userFacingMessage
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func createChannel() {
+        let slug = channelName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+        guard !slug.isEmpty else { return }
+        busy = true
+        errorMessage = nil
+        Task {
+            defer { busy = false }
+            do {
+                let conv = try await store.createChannel(
+                    name: slug,
+                    topic: channelTopic.trimmingCharacters(in: .whitespacesAndNewlines),
+                    discoverable: true
+                )
+                onOpened(conv.id)
+            } catch let error as IMV2APIError {
+                errorMessage = error.userFacingMessage
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Personal Sheet (Status, Appearance, Accent, Sign Out — NO Admin/Hosts)
+
+struct IMV2PersonalSheet: View {
+    let store: IMV2Store
+    @Binding var appearance: IMV2Appearance
+    @Binding var accent: GianAccent
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmSignOut = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: IMV2Space.gap) {
+                        IMV2MemberAvatar(
+                            member: store.currentMember,
+                            fallbackName: "You",
+                            isSelf: true,
+                            size: 48,
+                            showsPresence: true,
+                            presenceCutoutColor: IMV2Color.surface
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(store.currentMember?.displayName ?? "You")
+                                .font(.headline.bold())
+                                .foregroundStyle(IMV2Color.label)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(IMV2Color.presence)
+                                    .frame(width: 8, height: 8)
+                                Text("Active · \(IMV2Preferences.workspaceName)")
+                                    .font(.subheadline)
+                                    .foregroundStyle(IMV2Color.label2)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Appearance") {
+                    Picker("Theme", selection: $appearance) {
+                        ForEach(IMV2Appearance.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(GianAccent.allCases) { preset in
+                                Button {
+                                    accent = preset
+                                } label: {
+                                    Circle()
+                                        .fill(IMV2Color.accent(for: preset))
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            if accent == preset {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption.bold())
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(preset.name)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section {
+                    Button("Sign Out", role: .destructive) {
+                        confirmSignOut = true
+                    }
+                }
+            }
+            .navigationTitle("You")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .confirmationDialog("Sign out of \(IMV2Preferences.workspaceName)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+                Button("Sign Out", role: .destructive) {
+                    Task {
+                        await store.signOut()
+                        dismiss()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Local cached messages and drafts on this device will be cleared.")
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Recent History Sheet & Pure IM Member Profile
+
+struct IMV2RecentHistorySheet: View {
+    let store: IMV2Store
+    let recentIDs: [String]
+    var onSelect: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var conversations: [IMV2Conversation] {
+        let resolved = recentIDs.compactMap { store.conversationsByID[$0] }
+        return resolved.isEmpty ? Array((store.channels + store.dms).prefix(6)) : resolved
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(conversations) { conv in
+                let meID = store.currentMemberID ?? ""
+                let peer = conv.peerMemberID(excluding: meID).flatMap { store.membersByID[$0] }
+                Button {
+                    onSelect(conv.id)
+                } label: {
+                    HStack(spacing: IMV2Space.gap) {
+                        if conv.kind == .channel {
+                            Image(systemName: "number")
+                                .foregroundStyle(IMV2Color.label2)
+                                .frame(width: IMV2Space.avatarRow)
+                            Text(conv.name)
+                                .foregroundStyle(IMV2Color.label)
+                        } else {
+                            IMV2MemberAvatar(member: peer, fallbackName: "DM", size: IMV2Space.avatarRow, showsPresence: true)
+                            Text(peer?.displayName ?? "Direct Message")
+                                .foregroundStyle(IMV2Color.label)
+                            if peer?.isBot == true { IMV2BotTag() }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Recent")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+struct IMV2MemberProfileView: View {
+    let store: IMV2Store
+    let member: IMV2Member
+    var onStartDM: (String) -> Void
+
+    @Environment(\.gianAccent) private var accent
+    @State private var busy = false
+
+    var body: some View {
+        VStack(spacing: IMV2Space.margin) {
+            IMV2MemberAvatar(member: member, size: 72, showsPresence: true)
+                .padding(.top, IMV2Space.sectionGap)
+
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(member.displayName)
+                        .font(.title2.bold())
+                        .foregroundStyle(IMV2Color.label)
+                    if member.isBot {
+                        IMV2BotTag()
+                    }
+                }
+                Text("@\(member.handle)")
+                    .font(.subheadline)
+                    .foregroundStyle(IMV2Color.label3)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(member.online ? IMV2Color.presence : IMV2Color.label3)
+                        .frame(width: 8, height: 8)
+                    Text(member.online ? "Active" : "Away")
+                        .font(.footnote)
+                        .foregroundStyle(IMV2Color.label2)
+                }
+                .padding(.top, 2)
+            }
+
+            if member.id != store.currentMemberID {
+                Button {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        if let conv = try? await store.openDM(targetMemberID: member.id) {
+                            onStartDM(conv.id)
+                        }
+                    }
+                } label: {
+                    Label("Message", systemImage: "bubble.left")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(IMV2Color.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(
+                            IMV2Color.accent(for: accent),
+                            in: RoundedRectangle(cornerRadius: IMV2Radius.card, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .padding(.horizontal, IMV2Space.margin)
+                .padding(.top, IMV2Space.md)
+            }
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(IMV2Color.background)
+        .navigationTitle("Profile")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Compact Time Formatter
+
+enum IMV2TimeFormat {
+    static func short(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        if cal.isDateInYesterday(date) {
+            return "Yesterday"
+        }
+        return date.formatted(.dateTime.weekday(.abbreviated))
+    }
+
+    static func messageTime(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
+    }
+}

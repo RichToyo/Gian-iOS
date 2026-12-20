@@ -96,7 +96,7 @@ struct HomeScreen: View {
     private var directoryActions: some View {
         Button("Search conversations", systemImage: "magnifyingglass", action: onOpenSearch)
         DirectoryListMenu(
-            selection: Binding(get: { directory.view }, set: onSelectDirectoryView),
+            selection: Binding(get: { directory.view }, set: { onSelectDirectoryView($0) }),
             timeFilter: directory.timeFilter,
             onSelectTimeFilter: onSelectTimeFilter,
             onRefresh: { onRefreshDirectory(currentCollection) }

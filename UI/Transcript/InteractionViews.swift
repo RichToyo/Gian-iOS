@@ -41,8 +41,7 @@ struct InteractionCard: View {
             Image(systemName: icon)
                 .foregroundStyle(color)
             VStack(alignment: .leading, spacing: 2) {
-                (Text(summary).foregroundStyle(GianTheme.Colors.secondaryLabel)
-                    + Text(" · \(record.title)").foregroundStyle(GianTheme.Colors.label))
+                Text("\(Text(summary).foregroundStyle(GianTheme.Colors.secondaryLabel)) · \(Text(record.title).foregroundStyle(GianTheme.Colors.label))")
                     .font(GianTheme.Typography.caption)
                     .lineLimit(2)
                 if let subject = record.subject {
